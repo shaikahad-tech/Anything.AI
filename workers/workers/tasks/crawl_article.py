@@ -32,7 +32,9 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import ipaddress
 import os
+import socket
 import uuid
 from datetime import UTC, datetime
 from typing import Any
@@ -284,6 +286,58 @@ async def _ddg_search(query: str, max_results: int) -> list[str]:
             return []
 
 
+# ---------------------------------------------------------------------------
+# SSRF guard (audit S6)
+# ---------------------------------------------------------------------------
+# The crawler fetches URLs chosen by a search engine, follows redirects, and then
+# hands the page to Playwright, whose JS can issue requests of its own. Without a
+# check, a page that redirects to 169.254.169.254 or to an internal service turns
+# the worker into a proxy. Qdrant and Redis now require auth, which removes the
+# easiest payload, but the request itself must still be refused.
+
+BLOCKED_HOST_SUFFIXES = (".internal", ".local", ".localhost", ".svc", ".cluster.local")
+
+
+def _is_public_http_url(url: str) -> tuple[bool, str]:
+    """
+    Return (allowed, reason).
+
+    Rejects anything that is not plain HTTP(S) to a globally routable address.
+    """
+    try:
+        parsed = urlparse(url)
+    except ValueError as exc:
+        return False, f"unparseable url: {exc}"
+
+    if parsed.scheme not in ("http", "https"):
+        return False, f"scheme {parsed.scheme!r} is not http(s)"
+
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        return False, "no host"
+    if host == "localhost" or host.endswith(BLOCKED_HOST_SUFFIXES):
+        return False, f"blocked host {host!r}"
+
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except OSError as exc:
+        return False, f"dns resolution failed: {exc}"
+
+    for info in infos:
+        addr = ipaddress.ip_address(info[4][0])
+        if (
+            addr.is_private
+            or addr.is_loopback
+            or addr.is_link_local
+            or addr.is_reserved
+            or addr.is_multicast
+            or addr.is_unspecified
+        ):
+            return False, f"{host!r} resolves to non-public address {addr}"
+
+    return True, "ok"
+
+
 async def _robots_allowed(url: str) -> bool:
     try:
         parsed = urlparse(url)
@@ -301,6 +355,11 @@ async def _robots_allowed(url: str) -> bool:
 
 async def _fetch_and_extract(url: str) -> tuple[str, str, dict[str, Any]]:
     """Fetch URL and extract clean text via trafilatura. Falls back to Playwright."""
+    allowed, reason = _is_public_http_url(url)
+    if not allowed:
+        log.warning("crawl_article.blocked_url", url=url, reason=reason)
+        raise ValueError(f"refusing to fetch {url}: {reason}")
+
     try:
         async with httpx.AsyncClient(
             headers={"User-Agent": USER_AGENT},
@@ -309,6 +368,16 @@ async def _fetch_and_extract(url: str) -> tuple[str, str, dict[str, Any]]:
         ) as client:
             resp = await client.get(url)
             resp.raise_for_status()
+            # A redirect can land anywhere, so re-check the final URL.
+            final_allowed, final_reason = _is_public_http_url(str(resp.url))
+            if not final_allowed:
+                log.warning(
+                    "crawl_article.blocked_redirect",
+                    url=url,
+                    final_url=str(resp.url),
+                    reason=final_reason,
+                )
+                raise ValueError(f"refusing redirected url {resp.url}: {final_reason}")
             raw_html = resp.text
 
         text = (
@@ -338,6 +407,11 @@ async def _playwright_fetch(url: str) -> tuple[str, str, dict[str, Any]]:
         browser = await p.chromium.launch(headless=True)
         try:
             page = await browser.new_page(user_agent=USER_AGENT)
+            # Rendering is a second fetch path: a page that only fails
+            # trafilatura still must not be pointed at an internal address.
+            pw_allowed, pw_reason = _is_public_http_url(url)
+            if not pw_allowed:
+                raise ValueError(f"refusing to render {url}: {pw_reason}")
             await page.goto(url, wait_until="networkidle", timeout=30000)
             html = await page.content()
             text = await page.inner_text("body")
