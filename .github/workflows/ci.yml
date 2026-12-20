@@ -56,7 +56,10 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
           cache: pip
-      - run: pip install -r api/requirements.txt pytest==8.3.4 pytest-asyncio==0.25.0 pytest-env==1.1.5 tenacity==9.0.0
+      # The test suite exercises worker modules (tests/workers/*), which pull in
+      # the crawler dependencies (e.g. trafilatura). Install both requirement
+      # sets, as the import-check job does, or collection fails on import.
+      - run: pip install -r api/requirements.txt -r workers/requirements.txt pytest==8.3.4 pytest-asyncio==0.25.0 pytest-env==1.1.5 tenacity==9.0.0
       - run: pip install -e packages/shared-types -e packages/llm-client -e packages/llm-prompts
       - name: pytest
         run: python -m pytest tests/ eval/tests -q
