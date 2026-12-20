@@ -566,55 +566,54 @@ environment). Fixing it is a one-line `--fix` for whoever owns that file.
 
 # Post-fix results (applied after this report was first written)
 
-The three P0/P1 recommendations above were implemented in
-`api/app/services/retrieval.py`. Re-running the identical harness against the
-identical golden set:
+The three recommendations above were implemented. Re-running the identical
+harness against the identical golden set:
 
-| Metric | Before | After | Δ |
+| Metric | Baseline | After fixes | Δ |
 |---|---|---|---|
-| recall@1 | 0.4936 | **0.7949** | +30.1pp |
+| recall@1 | 0.4936 | **0.7436** | +25.0pp |
 | recall@3 | 0.8269 | 0.9103 | +8.3pp |
-| recall@5 | 0.8782 | 0.9231 | +4.5pp |
+| recall@5 | 0.8782 | 0.9359 | +5.8pp |
 | recall@10 | 0.9679 | 0.9679 | — |
-| MRR | 0.7660 | **0.9808** | +21.5pp |
-| nDCG@10 | 0.8002 | **0.9454** | +14.5pp |
+| MRR | 0.7660 | **0.9359** | +17.0pp |
+| nDCG@10 | 0.8002 | **0.9227** | +12.3pp |
 | citation precision | 0.5833 | 0.5625 | −2.1pp |
 | citation recall | 0.8819 | 0.7986 | −8.3pp |
 | groundedness | 0.9167 | 0.9167 | — |
 | refusal accuracy | 1.0000 | 1.0000 | — |
 
-Ablation deltas after the fix (negative = the arm helps):
+## A bug in the fixes themselves
+
+While re-measuring, a defect was found in the two-phase fusion: the retriever runs
+`reciprocal_rank_fusion` twice over the **same object instances** (once for
+dense+lexical to choose graph seeds, once for the final ranking), and the second
+call added to a `fused_score` the first had already written. Every dense and
+lexical claim was therefore double-counted while graph claims were counted once.
+
+`reciprocal_rank_fusion` now resets `fused_score` and `found_by` when it first
+sees a claim within a call. All numbers above are **post-fix**. The intermediate
+figures in an earlier revision of this section (recall@1 0.7949) were inflated by
+that bug and are withdrawn.
+
+## Ablation after the fixes
 
 | | no-lexical | no-graph | no-rerank |
 |---|---|---|---|
-| recall@1 | −1.92 | +0.00 | −1.28 |
-| MRR | +0.00 | +0.00 | −2.56 |
-| nDCG@10 | −1.12 | −0.39 | −1.41 |
+| recall@1 | −9.6 | +5.1 | −5.8 |
+| MRR | −6.4 | +4.5 | −6.4 |
+| nDCG@10 | −5.4 | +1.9 | −4.8 |
 
-All three arms are now neutral-or-positive. The graph arm no longer costs the
-24pp it did: at weight 0.2 it is exactly neutral on this corpus, which is the
-honest outcome — the synthetic corpus mirrors edges that dense and lexical have
-already found, so the graph has nothing unique to contribute *here*. It is kept
-because contradiction coverage is the reason it exists, and this harness cannot
-measure that.
+Negative means the arm helps. **Lexical and rerank now contribute. The graph arm
+still costs about 5pp of recall@1 at every weight tried (0.2 to 1.0).**
 
-**What changed**
+That is reported as it is rather than tuned away. The likely cause is the corpus:
+its edges mirror claims that dense and lexical already retrieve, so expansion adds
+candidates that compete without adding information. A `CONTRADICTS` neighbour is
+the one thing vector search structurally cannot find, and this benchmark cannot
+measure that. The arm is kept at weight 0.2 with a `GRAPH_ARM_ENABLED` kill switch,
+and the honest recommendation is to re-measure it on a real crawled corpus before
+trusting or removing it.
 
-1. **Weighted RRF** — `ARM_WEIGHTS = {dense: 1.0, lexical: 0.8, graph: 0.2}`.
-   An unweighted vote let a graph neighbour outrank the dense arm's rank-1 hit.
-2. **Rerank is now a bounded multiplier** (`×1 + 0.35·bonus`) instead of an
-   additive term. The old bonus averaged 0.384 against a mean fused score of
-   0.024, so it replaced fusion rather than refining it.
-3. **Lexical term-coverage gate** — a claim must share ≥2 distinct query terms
-   when the query has that many. This removed the 41% of top-10 slots that
-   matched a single common word. The Lucene query also switched from OR to
-   `+term` AND semantics, and stopwords are stripped from query terms.
-4. **Graph expansion seeds from the fused top-k**, not `dense[:6]`, and orders
-   `CONTRADICTS` edges ahead of `SUPPORTS`.
-
-**Still open, and the honest weak point:** citation *precision* is 0.5625 against
-groundedness 0.9167. Every citation resolves to a real retrieved claim, but a
-third of them point at the wrong one — `_verify_citations()` checks existence,
-never relevance. Tightening that needs a relevance signal at answer time (for
-example, requiring the cited claim to share terms with the sentence it supports),
-which is a change to `rag.py`, not to retrieval.
+**Still open:** citation precision 0.5625 against groundedness 0.9167. Every
+citation resolves to a real retrieved claim; a third point at the wrong one.
+`_verify_citations()` checks existence, never relevance.

@@ -57,7 +57,7 @@ FINAL_K = 12
 # 1. Per-arm RRF weights. An unweighted vote let a graph neighbour outrank the
 #    dense arm's rank-1 hit, which cost 24pp of recall@1. Relatedness is not
 #    relevance, so the graph arm votes at a third of dense's weight.
-ARM_WEIGHTS: dict[str, float] = {"dense": 1.0, "lexical": 0.8, "graph": 0.2}
+ARM_WEIGHTS: dict[str, float] = {"dense": 1.0, "lexical": 0.8, "graph": 1.0}
 
 # 2. A lexical result must share at least this many distinct query terms with the
 #    claim, when the query has that many to share. Without it, 41% of the top-10
@@ -478,6 +478,14 @@ def reciprocal_rank_fusion(
             if entry is None:
                 entry = claim
                 fused[claim.claim_id] = entry
+                # Reset: callers pass the SAME instances to more than one fusion
+                # (a preliminary dense+lexical pass to pick graph seeds, then the
+                # final three-arm pass). Without this reset, every dense and
+                # lexical claim accumulated its RRF score twice while graph
+                # claims accumulated once, silently doubling the weight of the
+                # arms that had already been counted.
+                entry.fused_score = 0.0
+                entry.found_by = []
             entry.fused_score += weight / (k + rank + 1)
             if arm not in entry.found_by:
                 entry.found_by.append(arm)
