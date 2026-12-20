@@ -155,7 +155,7 @@ async def _crawl_article_async(
             # insert_source is synchronous too; ``await insert_source(...)``
             # awaited None and raised TypeError, which the per-URL handler then
             # swallowed — every article crawl reported "0 sources" and did nothing.
-            inserted = await asyncio.to_thread(
+            persisted_id = await asyncio.to_thread(
                 insert_source,
                 {
                     "id": source_id,
@@ -168,8 +168,18 @@ async def _crawl_article_async(
                     "s3_blob_key": blob_key,
                 },
             )
-            if not inserted:
-                log.info("crawl_article.source_exists", url=url, source_id=source_id)
+            # P16: insert_source returns the id that is *actually* persisted. The
+            # upsert keeps the existing row's primary key on conflict, so the id
+            # minted above is not necessarily the one in Postgres - handing it to
+            # extraction made its Source MATCH silently miss.
+            if persisted_id != source_id:
+                log.info(
+                    "crawl_article.source_rekeyed",
+                    url=url,
+                    requested_id=source_id,
+                    persisted_id=persisted_id,
+                )
+            source_id = persisted_id
 
             title = metadata.get("title") or url
             publish_ws(

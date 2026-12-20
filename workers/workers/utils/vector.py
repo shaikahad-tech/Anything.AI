@@ -134,3 +134,54 @@ class QdrantSyncStore:
                     }
                 },
             )
+
+    def delete_stale_for_source(self, source_id: str, keep_claim_ids: list[str]) -> int:
+        """
+        Delete the vectors for one source that a re-extraction no longer produced.
+
+        Claim ids are derived from the verified span, so a retry normally
+        reproduces the same ids. When the model quotes a different span the id
+        changes, and without this prune the superseded points stay in the index
+        and are served by retrieval as claims that no longer exist in the graph.
+        Returns the number of points removed.
+        """
+        keep = set(keep_claim_ids)
+        removed = 0
+        with httpx.Client(timeout=TIMEOUT) as client:
+            resp = client.post(
+                f"{self._url}/collections/{COLLECTION_NAME}/points/scroll",
+                headers=self._headers(),
+                json={
+                    "filter": {"must": [{"key": "source_id", "match": {"value": source_id}}]},
+                    "limit": 1000,
+                    "with_payload": True,
+                },
+            )
+            if resp.status_code >= 400:
+                log.warning("qdrant.scroll_failed", source_id=source_id, status=resp.status_code)
+                return 0
+            points = (resp.json().get("result") or {}).get("points") or []
+
+        stale = [
+            point["id"]
+            for point in points
+            if (point.get("payload") or {}).get("claim_id") not in keep
+        ]
+        if not stale:
+            return 0
+
+        with httpx.Client(timeout=TIMEOUT) as client:
+            resp = client.post(
+                f"{self._url}/collections/{COLLECTION_NAME}/points/delete",
+                headers=self._headers(),
+                params={"wait": "true"},
+                json={"points": stale},
+            )
+            if resp.status_code >= 400:
+                log.warning(
+                    "qdrant.delete_stale_failed", source_id=source_id, status=resp.status_code
+                )
+                return 0
+        removed = len(stale)
+        log.info("qdrant.stale_pruned", source_id=source_id, removed=removed)
+        return removed

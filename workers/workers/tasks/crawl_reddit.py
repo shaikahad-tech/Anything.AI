@@ -151,7 +151,7 @@ def _crawl_reddit(rabbit_hole_id: str, query: str, depth: int) -> list[Extractio
             upload_blob(blob_key, full_text.encode())
 
             source_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"rhm:source:{rabbit_hole_id}:{url}"))
-            inserted = insert_source(
+            persisted_id = insert_source(
                 {
                     "id": source_id,
                     "rabbit_hole_id": rabbit_hole_id,
@@ -163,8 +163,18 @@ def _crawl_reddit(rabbit_hole_id: str, query: str, depth: int) -> list[Extractio
                     "s3_blob_key": blob_key,
                 }
             )
-            if not inserted:
-                log.info("crawl_reddit.source_exists", url=url, source_id=source_id)
+            # P16: insert_source returns the id that is *actually* persisted. The
+            # upsert keeps the existing row's primary key on conflict, so the id
+            # minted above is not necessarily the one in Postgres - handing it to
+            # extraction made its Source MATCH silently miss.
+            if persisted_id != source_id:
+                log.info(
+                    "crawl_reddit.source_rekeyed",
+                    url=url,
+                    requested_id=source_id,
+                    persisted_id=persisted_id,
+                )
+            source_id = persisted_id
 
             publish_ws(
                 rabbit_hole_id,

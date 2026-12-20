@@ -39,6 +39,11 @@ Fixes over the original, in order of how badly they hurt:
   model cannot dispatch the same crawl five times against a rate-limited crawler.
 * **Every WebSocket event carries a real UTC timestamp** (``""`` before), and the
   error path publishes ``job_failed`` before retrying.
+* **P10 — an expansion arms its own finaliser.** ``chord_managed`` is per run, and
+  an entity expansion on a live hole is not "the run": its crawls would land, its
+  extractions would run, and nothing would ever schedule the contradiction and
+  timeline pass over the claims they produced. Both expansion paths now arm the
+  fallback finaliser themselves.
 
 Task names and signatures are unchanged: ``expand_topic_task`` and
 ``expand_entity_task`` are dispatched by name from ``api/app/celery_client.py``.
@@ -55,6 +60,7 @@ import httpx
 import structlog
 from celery import chord, group
 from celery.canvas import Signature
+from celery.exceptions import SoftTimeLimitExceeded
 from neo4j import Driver, GraphDatabase
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
@@ -62,6 +68,7 @@ from rhm_llm_client import LLMError, SyncChatClient, fast_model
 from rhm_llm_prompts import QUERY_EXPANSION_V1
 from rhm_shared_types.models import NodeLabel, SourceType
 from workers.celery_app import app
+from workers.pipeline import arm_quiet_finaliser
 from workers.utils.pubsub import publish_ws, ws_event
 
 log = structlog.get_logger(__name__)
@@ -145,6 +152,10 @@ def expand_topic_task(
                     stage="expansion",
                 )
             )
+            # P10: the chord callback is a progress event, not the pipeline tail.
+            # Arm the finaliser so this fan-out's claims still get their
+            # contradiction + timeline pass even if the chord unlock is lost.
+            arm_quiet_finaliser(rabbit_hole_id)
         else:
             log.warning(
                 "expansion.nothing_dispatched",
@@ -176,6 +187,15 @@ def expand_topic_task(
         log.info("expansion.dispatched", **result)
         return result
 
+    except SoftTimeLimitExceeded as exc:
+        # P11: never retry an already-timed-out task.
+        log.error(
+            "expansion.soft_time_limit",
+            rabbit_hole_id=rabbit_hole_id,
+            error=str(exc),
+            action="terminal failure, not retried",
+        )
+        raise
     except ValueError as exc:
         # Bad input cannot be fixed by retrying.
         log.error("expansion.invalid_input", rabbit_hole_id=rabbit_hole_id, error=str(exc))
@@ -277,6 +297,10 @@ def expand_entity_task(
                     stage="entity_expansion",
                 )
             )
+            # P10: an entity expansion on a live hole never armed a finaliser, so
+            # the claims it produced were never given a contradiction/timeline
+            # pass. Arm one for this fan-out explicitly.
+            arm_quiet_finaliser(rabbit_hole_id)
 
         log.info(
             "expansion.entity_dispatched",
@@ -292,6 +316,15 @@ def expand_entity_task(
             "jobs_dispatched": len(dispatched),
         }
 
+    except SoftTimeLimitExceeded as exc:
+        log.error(
+            "expansion.entity_soft_time_limit",
+            rabbit_hole_id=rabbit_hole_id,
+            node_id=node_id,
+            error=str(exc),
+            action="terminal failure, not retried",
+        )
+        raise
     except ValueError as exc:
         log.error(
             "expansion.entity_invalid_input",
@@ -632,7 +665,7 @@ def _normalise_source_types(values: object) -> set[SourceType]:
     """Parse the requested source types, defaulting to articles."""
     if isinstance(values, str):
         candidates: list[object] = [values]
-    elif isinstance(values, (list, tuple, set)):
+    elif isinstance(values, list | tuple | set):
         candidates = list(values)
     else:
         candidates = []

@@ -17,6 +17,27 @@ Fixes over the original:
   turned a Qdrant outage into "0 contradictions found" — a false negative
   indistinguishable from a clean result.
 * **The driver is always closed.**
+
+Audit fixes (P11, P12, P13, P14):
+
+* **P12 — a malformed completion is not a verdict.** ``_classify`` returned
+  ``{"relation": "neutral"}`` on a JSON parse error and the caller wrote a
+  ``CHECKED`` edge, so a real contradiction was suppressed *permanently* by one
+  bad token stream. A parse failure now leaves no ``CHECKED`` edge at all: the
+  pair is released and re-adjudicated on the next run.
+* **P13 — the check-and-claim is atomic, and ``CHECKED`` can be invalidated.**
+  Two concurrent runs could both adjudicate the same pair, and a ``CHECKED`` edge
+  could never be revisited. The edge is now merged with ``status='in_progress'``
+  inside one transaction *before* the LLM call, so a second worker skips it; the
+  edge records ``prompt_version`` and ``model`` so a prompt upgrade invalidates
+  it, and an abandoned claim (a worker that died mid-call) goes stale and is
+  re-claimable.
+* **P14 — coverage is bounded and visible.** The seed query had no ``ORDER BY``,
+  so the 40 pairs a hole ever got were whatever Neo4j happened to return; the cap
+  is now configurable and the log/result reports ``evaluated`` against
+  ``candidates`` (and whether it truncated), instead of silently doing 40 pairs
+  once and never again.
+* **P11 — a soft time limit is not retried.**
 """
 
 from __future__ import annotations
@@ -24,10 +45,11 @@ from __future__ import annotations
 import json
 import os
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Final
 
 import httpx
 import structlog
+from celery.exceptions import SoftTimeLimitExceeded
 from neo4j import GraphDatabase
 from tenacity import (
     retry,
@@ -39,6 +61,7 @@ from tenacity import (
 from rhm_llm_client import LLMError, SyncChatClient, quality_model
 from rhm_llm_prompts import CONTRADICTION_ADJUDICATION_V1
 from workers.celery_app import app
+from workers.pipeline import heartbeat
 from workers.utils.pubsub import publish_ws
 from workers.utils.vector import COLLECTION_NAME, QDRANT_URL, _headers
 
@@ -48,11 +71,22 @@ NEO4J_URI = os.environ.get("NEO4J_URI", "bolt://localhost:7687")
 NEO4J_USER = os.environ.get("NEO4J_USER", "neo4j")
 NEO4J_PASSWORD = os.environ.get("NEO4J_PASSWORD", "rabbitholepass")
 
-SIMILARITY_THRESHOLD = 0.62
-MAX_SEED_CLAIMS = 60
-NEIGHBOURS_PER_SEED = 6
-MAX_CANDIDATES_PER_RUN = 40
+SIMILARITY_THRESHOLD = float(os.environ.get("CONTRADICTION_SIMILARITY_THRESHOLD", "0.62"))
+NEIGHBOURS_PER_SEED = int(os.environ.get("CONTRADICTION_NEIGHBOURS_PER_SEED", "6"))
+# P14: the old 60/40 pair cap was hardcoded, undocumented in the output, and
+# applied once for the life of the hole. Both caps are configurable now.
+MAX_SEED_CLAIMS: Final[int] = int(os.environ.get("CONTRADICTION_MAX_SEEDS", "200"))
+MAX_CANDIDATES_PER_RUN: Final[int] = int(os.environ.get("CONTRADICTION_MAX_PAIRS", "120"))
 MIN_CONTRADICTION_CONFIDENCE = 0.55
+#: P13: bumped whenever CONTRADICTION_ADJUDICATION_V1's wording changes, which
+#: invalidates every ``CHECKED`` edge written by the previous prompt.
+CONTRADICTION_PROMPT_VERSION: Final[str] = os.environ.get("CONTRADICTION_PROMPT_VERSION", "v1")
+#: P13: an in-progress claim older than this belonged to a worker that died.
+CLAIM_STALE_SECONDS: Final[int] = int(os.environ.get("CONTRADICTION_CLAIM_STALE_SECONDS", "900"))
+
+
+class _Unparseable(Exception):
+    """The model returned something that is not a verdict (P12)."""
 
 
 @app.task(
@@ -64,7 +98,17 @@ MIN_CONTRADICTION_CONFIDENCE = 0.55
 def contradiction_task(self, rabbit_hole_id: str) -> dict[str, Any]:
     driver = GraphDatabase.driver(NEO4J_URI, auth=(NEO4J_USER, NEO4J_PASSWORD))
     try:
-        return _run(driver, rabbit_hole_id)
+        return _run(driver, rabbit_hole_id, task_id=getattr(self.request, "id", None))
+    except SoftTimeLimitExceeded as exc:
+        # P11: retrying a task that has already burned its soft limit just burns
+        # another one. Fail terminally.
+        log.error(
+            "contradiction.soft_time_limit",
+            rabbit_hole_id=rabbit_hole_id,
+            error=str(exc),
+            action="terminal failure, not retried",
+        )
+        raise
     except Exception as exc:
         log.error("contradiction.failed", rabbit_hole_id=rabbit_hole_id, error=str(exc))
         raise self.retry(exc=exc)
@@ -72,10 +116,13 @@ def contradiction_task(self, rabbit_hole_id: str) -> dict[str, Any]:
         driver.close()
 
 
-def _run(driver: Any, rabbit_hole_id: str) -> dict[str, Any]:
+def _run(driver: Any, rabbit_hole_id: str, task_id: str | None = None) -> dict[str, Any]:
     log.info("contradiction.start", rabbit_hole_id=rabbit_hole_id)
 
     with driver.session() as session:
+        # P14: deterministic seed selection. Without the ORDER BY the 40 pairs a
+        # hole ever got were an arbitrary slice of whatever Neo4j returned first,
+        # which made coverage unreproducible and invisible.
         rows = session.run(
             """
             MATCH (c:Claim {rabbit_hole_id: $rabbit_hole_id})
@@ -84,6 +131,7 @@ def _run(driver: Any, rabbit_hole_id: str) -> dict[str, Any]:
             RETURN c.id AS claim_id, c.text AS claim_text,
                    s.id AS source_id, s.url AS source_url,
                    coalesce(s.credibility_score, 0.5) AS credibility_score
+            ORDER BY c.id
             LIMIT $limit
             """,
             {"rabbit_hole_id": rabbit_hole_id, "limit": MAX_SEED_CLAIMS},
@@ -91,114 +139,144 @@ def _run(driver: Any, rabbit_hole_id: str) -> dict[str, Any]:
         claims = [dict(r) for r in rows]
 
     if len(claims) < 2:
-        log.info("contradiction.too_few_claims", rabbit_hole_id=rabbit_hole_id)
-        return {"rabbit_hole_id": rabbit_hole_id, "contradictions": 0, "evaluated": 0}
+        log.info("contradiction.too_few_claims", rabbit_hole_id=rabbit_hole_id, claims=len(claims))
+        return _stats(rabbit_hole_id, contradictions=0, candidates=0, evaluated=0)
 
     candidates = _candidate_pairs(claims, rabbit_hole_id)
     if not candidates:
-        return {"rabbit_hole_id": rabbit_hole_id, "contradictions": 0, "evaluated": 0}
-
-    # Drop pairs already adjudicated on a previous run.
-    already = _checked_pairs(driver, rabbit_hole_id)
-    fresh = [p for p in candidates if _pair_key(p[0]["claim_id"], p[1]["claim_id"]) not in already]
-    log.info(
-        "contradiction.candidates",
-        rabbit_hole_id=rabbit_hole_id,
-        candidates=len(candidates),
-        already_checked=len(already),
-        fresh=len(fresh),
-    )
+        log.info("contradiction.no_candidates", rabbit_hole_id=rabbit_hole_id, seeds=len(claims))
+        return _stats(rabbit_hole_id, contradictions=0, candidates=0, evaluated=0)
 
     chat = SyncChatClient()
+    model = quality_model()
     written = 0
     evaluated = 0
+    skipped_claimed = 0
+    unparseable = 0
 
-    with driver.session() as session:
-        for claim_a, claim_b in fresh[:MAX_CANDIDATES_PER_RUN]:
-            evaluated += 1
-            try:
-                verdict = _classify(chat, claim_a, claim_b)
-            except LLMError as exc:
-                log.warning(
-                    "contradiction.classify_failed",
-                    claim_a=claim_a["claim_id"],
-                    error=str(exc),
-                )
-                continue
+    for claim_a, claim_b in candidates[:MAX_CANDIDATES_PER_RUN]:
+        heartbeat(task_id)
+        a_id, b_id = _ordered(claim_a["claim_id"], claim_b["claim_id"])
 
-            a_id, b_id = _ordered(claim_a["claim_id"], claim_b["claim_id"])
-            relation = verdict.get("relation")
-            confidence = float(verdict.get("confidence") or 0.0)
+        # P13: check-and-claim atomically, before spending an LLM call.
+        if not _claim_pair(driver, rabbit_hole_id, a_id, b_id, model):
+            skipped_claimed += 1
+            continue
 
-            if relation == "contradiction" and confidence >= MIN_CONTRADICTION_CONFIDENCE:
-                weighted = confidence * (
-                    0.5 + 0.5 * ((claim_a["credibility_score"] + claim_b["credibility_score"]) / 2)
-                )
-                session.run(
-                    """
-                    MATCH (a:Claim {id: $a_id})
-                    MATCH (b:Claim {id: $b_id})
-                    MERGE (a)-[r:CONTRADICTS]->(b)
-                    SET r.confidence = $confidence,
-                        r.llm_rationale = $rationale,
-                        r.raw_llm_confidence = $raw,
-                        r.minority_view = $minority,
-                        r.adjudicated_at = $now
-                    """,
-                    {
-                        "a_id": a_id,
-                        "b_id": b_id,
+        evaluated += 1
+        try:
+            verdict = _classify(chat, claim_a, claim_b)
+        except _Unparseable as exc:
+            # P12: no verdict means no CHECKED edge. The claim is released so the
+            # next run re-adjudicates instead of inheriting a fake "neutral".
+            unparseable += 1
+            log.warning(
+                "contradiction.unparseable_released",
+                rabbit_hole_id=rabbit_hole_id,
+                claim_a=a_id,
+                claim_b=b_id,
+                error=str(exc),
+                action="pair released for the next run; no CHECKED edge written",
+            )
+            _release_pair(driver, a_id, b_id, reason="unparseable")
+            continue
+        except LLMError as exc:
+            log.warning(
+                "contradiction.classify_failed",
+                claim_a=a_id,
+                claim_b=b_id,
+                error=str(exc),
+            )
+            _release_pair(driver, a_id, b_id, reason="llm_error")
+            continue
+
+        relation = verdict.get("relation")
+        confidence = float(verdict.get("confidence") or 0.0)
+        rationale = str(verdict.get("rationale") or "")
+        minority = verdict.get("minority_view")
+
+        if relation == "contradiction" and confidence >= MIN_CONTRADICTION_CONFIDENCE:
+            weighted = confidence * (
+                0.5 + 0.5 * ((claim_a["credibility_score"] + claim_b["credibility_score"]) / 2)
+            )
+            _write_verdict(
+                driver,
+                rabbit_hole_id=rabbit_hole_id,
+                a_id=a_id,
+                b_id=b_id,
+                relation="contradiction",
+                confidence=weighted,
+                raw_confidence=confidence,
+                rationale=rationale,
+                minority=minority,
+                model=model,
+            )
+            written += 1
+            publish_ws(
+                rabbit_hole_id,
+                {
+                    "type": "edge_added",
+                    "rabbit_hole_id": rabbit_hole_id,
+                    "payload": {
+                        "source": a_id,
+                        "target": b_id,
+                        "type": "contradiction",
                         "confidence": weighted,
-                        "rationale": verdict.get("rationale") or "",
-                        "raw": confidence,
-                        "minority": verdict.get("minority_view"),
-                        "now": datetime.now(UTC).isoformat(),
+                        "rationale": rationale[:120],
                     },
-                )
-                written += 1
-                publish_ws(
-                    rabbit_hole_id,
-                    {
-                        "type": "edge_added",
-                        "rabbit_hole_id": rabbit_hole_id,
-                        "payload": {
-                            "source": a_id,
-                            "target": b_id,
-                            "type": "contradiction",
-                            "confidence": weighted,
-                            "rationale": (verdict.get("rationale") or "")[:120],
-                        },
-                        "timestamp": datetime.now(UTC).isoformat(),
-                    },
-                )
-            else:
-                # Record that this pair was evaluated, so it is not re-billed.
-                session.run(
-                    """
-                    MATCH (a:Claim {id: $a_id})
-                    MATCH (b:Claim {id: $b_id})
-                    MERGE (a)-[c:CHECKED]->(b)
-                    SET c.relation = $relation, c.at = $now
-                    """,
-                    {
-                        "a_id": a_id,
-                        "b_id": b_id,
-                        "relation": str(relation),
-                        "now": datetime.now(UTC).isoformat(),
-                    },
-                )
+                    "timestamp": datetime.now(UTC).isoformat(),
+                },
+            )
+        else:
+            # A real verdict: record it so the pair is not re-billed.
+            _write_verdict(
+                driver,
+                rabbit_hole_id=rabbit_hole_id,
+                a_id=a_id,
+                b_id=b_id,
+                relation=str(relation),
+                confidence=confidence,
+                raw_confidence=confidence,
+                rationale=rationale,
+                minority=minority,
+                model=model,
+            )
 
+    truncated = len(candidates) > MAX_CANDIDATES_PER_RUN
     log.info(
         "contradiction.done",
         rabbit_hole_id=rabbit_hole_id,
+        seeds=len(claims),
+        candidates=len(candidates),
         evaluated=evaluated,
+        skipped_already_claimed=skipped_claimed,
+        unparseable=unparseable,
         contradictions=written,
+        cap=MAX_CANDIDATES_PER_RUN,
+        truncated=truncated,
+        prompt_version=CONTRADICTION_PROMPT_VERSION,
+        model=model,
     )
-    return {
-        "rabbit_hole_id": rabbit_hole_id,
-        "contradictions": written,
-        "evaluated": evaluated,
-    }
+    if truncated:
+        log.warning(
+            "contradiction.coverage_truncated",
+            rabbit_hole_id=rabbit_hole_id,
+            candidates=len(candidates),
+            evaluated_cap=MAX_CANDIDATES_PER_RUN,
+            hint="raise CONTRADICTION_MAX_PAIRS to widen coverage",
+        )
+    return _stats(
+        rabbit_hole_id,
+        contradictions=written,
+        candidates=len(candidates),
+        evaluated=evaluated,
+        truncated=truncated,
+        unparseable=unparseable,
+    )
+
+
+def _stats(rabbit_hole_id: str, **fields: Any) -> dict[str, Any]:
+    return {"rabbit_hole_id": rabbit_hole_id, **fields}
 
 
 def _pair_key(a: str, b: str) -> tuple[str, str]:
@@ -210,15 +288,178 @@ def _ordered(a: str, b: str) -> tuple[str, str]:
 
 
 def _checked_pairs(driver: Any, rabbit_hole_id: str) -> set[tuple[str, str]]:
+    """Pairs with a *finished* adjudication under the current prompt (P13)."""
     with driver.session() as session:
         rows = session.run(
             """
             MATCH (a:Claim {rabbit_hole_id: $rid})-[r:CHECKED|CONTRADICTS]->(b:Claim)
+            WHERE coalesce(r.status, 'done') = 'done'
+              AND coalesce(r.prompt_version, $pv) = $pv
             RETURN a.id AS a, b.id AS b
             """,
-            {"rid": rabbit_hole_id},
+            {"rid": rabbit_hole_id, "pv": CONTRADICTION_PROMPT_VERSION},
         )
         return {_pair_key(r["a"], r["b"]) for r in rows}
+
+
+def _claim_pair(driver: Any, rabbit_hole_id: str, a_id: str, b_id: str, model: str) -> bool:
+    """
+    Atomically claim a pair for adjudication (P13). True when *this* worker won.
+
+    The ``MERGE`` and the ``SET`` happen in one explicit transaction, so the
+    relationship's write lock is held until commit: a concurrent worker blocks,
+    then reads ``status = 'in_progress'`` and skips. A claim older than
+    ``CLAIM_STALE_SECONDS`` is re-claimable, so a worker that died mid-call does
+    not park the pair forever. An edge adjudicated under a *different* prompt
+    version is re-claimable too — that is how a prompt upgrade invalidates.
+    """
+    now = datetime.now(UTC)
+    stale_before = now.timestamp() - CLAIM_STALE_SECONDS
+    with driver.session() as session:
+        tx = session.begin_transaction()
+        try:
+            record = tx.run(
+                """
+                MATCH (a:Claim {id: $a_id, rabbit_hole_id: $rid})
+                MATCH (b:Claim {id: $b_id, rabbit_hole_id: $rid})
+                MERGE (a)-[c:CHECKED]->(b)
+                RETURN c.status AS status,
+                       c.claimed_at AS claimed_at,
+                       c.prompt_version AS prompt_version
+                """,
+                {"a_id": a_id, "b_id": b_id, "rid": rabbit_hole_id},
+            ).single()
+            if record is None:
+                tx.rollback()
+                log.warning(
+                    "contradiction.claim_no_claims",
+                    claim_a=a_id,
+                    claim_b=b_id,
+                    rabbit_hole_id=rabbit_hole_id,
+                )
+                return False
+
+            status = record["status"]
+            claimed_at = record["claimed_at"]
+            prompt_version = record["prompt_version"]
+            fresh_claim = (
+                status == "in_progress"
+                and claimed_at is not None
+                and float(claimed_at) >= stale_before
+            )
+            current_verdict = status == "done" and (
+                prompt_version is None or str(prompt_version) == CONTRADICTION_PROMPT_VERSION
+            )
+            if fresh_claim or current_verdict:
+                tx.rollback()
+                return False
+
+            tx.run(
+                """
+                MATCH (a:Claim {id: $a_id, rabbit_hole_id: $rid})-[c:CHECKED]->(b:Claim {id: $b_id})
+                SET c.status = 'in_progress',
+                    c.claimed_at = $now,
+                    c.prompt_version = $pv,
+                    c.model = $model,
+                    c.claimed_by = $worker
+                """,
+                {
+                    "a_id": a_id,
+                    "b_id": b_id,
+                    "rid": rabbit_hole_id,
+                    "now": now.timestamp(),
+                    "pv": CONTRADICTION_PROMPT_VERSION,
+                    "model": model,
+                    "worker": os.environ.get("HOSTNAME", "worker"),
+                },
+            )
+            tx.commit()
+            return True
+        except Exception:
+            tx.rollback()
+            raise
+
+
+def _release_pair(driver: Any, a_id: str, b_id: str, *, reason: str) -> None:
+    """Give a claimed pair back without recording a verdict (P12)."""
+    with driver.session() as session:
+        session.run(
+            """
+            MATCH (a:Claim {id: $a_id})-[c:CHECKED]->(b:Claim {id: $b_id})
+            WHERE c.status = 'in_progress'
+            SET c.status = 'pending_retry',
+                c.claimed_at = 0.0,
+                c.release_reason = $reason
+            """,
+            {"a_id": a_id, "b_id": b_id, "reason": reason},
+        )
+
+
+def _write_verdict(
+    driver: Any,
+    *,
+    rabbit_hole_id: str,
+    a_id: str,
+    b_id: str,
+    relation: str,
+    confidence: float,
+    raw_confidence: float,
+    rationale: str,
+    minority: Any,
+    model: str,
+) -> None:
+    """Record the adjudication: a CONTRADICTS edge and a finished CHECKED edge."""
+    now = datetime.now(UTC)
+    with driver.session() as session:
+        if relation == "contradiction":
+            session.run(
+                """
+                MATCH (a:Claim {id: $a_id, rabbit_hole_id: $rid})
+                MATCH (b:Claim {id: $b_id, rabbit_hole_id: $rid})
+                MERGE (a)-[r:CONTRADICTS]->(b)
+                SET r.confidence = $confidence,
+                    r.llm_rationale = $rationale,
+                    r.raw_llm_confidence = $raw,
+                    r.minority_view = $minority,
+                    r.adjudicated_at = $now,
+                    r.prompt_version = $pv,
+                    r.model = $model
+                """,
+                {
+                    "a_id": a_id,
+                    "b_id": b_id,
+                    "rid": rabbit_hole_id,
+                    "confidence": confidence,
+                    "rationale": rationale,
+                    "raw": raw_confidence,
+                    "minority": minority,
+                    "now": now.isoformat(),
+                    "pv": CONTRADICTION_PROMPT_VERSION,
+                    "model": model,
+                },
+            )
+        session.run(
+            """
+            MATCH (a:Claim {id: $a_id, rabbit_hole_id: $rid})-[c:CHECKED]->(b:Claim {id: $b_id})
+            SET c.status = 'done',
+                c.relation = $relation,
+                c.confidence = $confidence,
+                c.at = $now,
+                c.claimed_at = 0.0,
+                c.prompt_version = $pv,
+                c.model = $model
+            """,
+            {
+                "a_id": a_id,
+                "b_id": b_id,
+                "rid": rabbit_hole_id,
+                "relation": relation,
+                "confidence": confidence,
+                "now": now.isoformat(),
+                "pv": CONTRADICTION_PROMPT_VERSION,
+                "model": model,
+            },
+        )
 
 
 def _candidate_pairs(
@@ -235,7 +476,10 @@ def _candidate_pairs(
         log.error("contradiction.vector_fetch_failed", error=str(exc))
         return []
 
-    for claim_id, vector in vectors.items():
+    # Deterministic iteration order (P14): dict order follows the ordered seed
+    # query, but the neighbour loop must not depend on HTTP response order.
+    for claim_id in sorted(vectors):
+        vector = vectors[claim_id]
         if claim_id not in by_id:
             continue
         try:
@@ -244,7 +488,7 @@ def _candidate_pairs(
             log.error("contradiction.search_failed", claim_id=claim_id, error=str(exc))
             continue
 
-        for payload, score in neighbours:
+        for payload, score in sorted(neighbours, key=lambda item: (-item[1], str(item[0]))):
             other_id = payload.get("claim_id")
             if not other_id or other_id == claim_id or other_id not in by_id:
                 continue
@@ -314,6 +558,14 @@ def _search(vector: list[float], rabbit_hole_id: str) -> list[tuple[dict[str, An
 def _classify(
     chat: SyncChatClient, claim_a: dict[str, Any], claim_b: dict[str, Any]
 ) -> dict[str, Any]:
+    """
+    Adjudicate one pair.
+
+    P12: a completion that is not parseable JSON raises :class:`_Unparseable`
+    instead of returning ``neutral``. The old fallback wrote a permanent
+    ``CHECKED`` edge with a ``neutral`` verdict, so a single malformed completion
+    suppressed a genuine contradiction for the life of the rabbit hole.
+    """
     prompt = CONTRADICTION_ADJUDICATION_V1.format(
         claim_a_id=claim_a["claim_id"],
         claim_a_text=claim_a["claim_text"],
@@ -337,7 +589,11 @@ def _classify(
     elif "```" in content:
         content = content.split("```", 1)[1].split("```", 1)[0].strip()
     try:
-        return json.loads(content)
-    except json.JSONDecodeError:
-        log.warning("contradiction.bad_json", preview=content[:200])
-        return {"relation": "neutral", "confidence": 0.0, "rationale": ""}
+        parsed = json.loads(content)
+    except json.JSONDecodeError as exc:
+        log.warning("contradiction.bad_json", preview=content[:200], error=str(exc))
+        raise _Unparseable(f"malformed adjudication JSON: {exc}") from exc
+    if not isinstance(parsed, dict) or "relation" not in parsed:
+        log.warning("contradiction.bad_shape", preview=content[:200])
+        raise _Unparseable("adjudication JSON has no 'relation' field")
+    return parsed

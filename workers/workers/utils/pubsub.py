@@ -169,3 +169,52 @@ def ws_event(event_type: str, rabbit_hole_id: str, payload: dict[str, Any]) -> d
         "payload": payload,
         "timestamp": datetime.now(UTC).isoformat(),
     }
+
+
+def publish_ws_batch(
+    rabbit_hole_id: str,
+    messages: list[dict[str, Any]],
+    *,
+    batch_size: int = 100,
+) -> int:
+    """
+    Publish many events in as few round trips as possible.
+
+    Extraction used to call ``publish_ws`` once per claim. Each call is a
+    blocking PUBLISH with a 2 s socket timeout, so 500 claims during a Redis
+    degradation could burn 1,000 s inside a 900 s soft time limit — which then
+    timed out, retried, and re-billed the LLM.
+
+    Returns the number of messages successfully published. Never raises, for the
+    same reason ``publish_ws`` does not.
+    """
+    if not rabbit_hole_id or not messages:
+        return 0
+
+    channel = f"{CHANNEL_PREFIX}{rabbit_hole_id}"
+    published = 0
+
+    for start in range(0, len(messages), max(batch_size, 1)):
+        chunk = messages[start : start + batch_size]
+        try:
+            pipe = _get_redis().pipeline(transaction=False)
+            for message in chunk:
+                pipe.publish(channel, _serialise(message, channel))
+            results = pipe.execute()
+        except (redis.RedisError, OSError) as exc:
+            _record(False, f"batch {type(exc).__name__}: {exc}")
+            log.warning(
+                "pubsub.publish_batch_failed",
+                channel=channel,
+                attempted=len(chunk),
+                error=str(exc),
+            )
+            continue
+        for result in results:
+            if result:
+                _record(True, None)
+                published += 1
+            else:
+                _record(True, None)
+
+    return published
