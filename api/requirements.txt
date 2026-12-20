@@ -1,18 +1,40 @@
-fastapi==0.111.0
-uvicorn[standard]==0.30.1
-pydantic==2.7.4
-pydantic-settings==2.3.4
-sqlalchemy[asyncio]==2.0.31
-asyncpg==0.29.0
-alembic==1.13.1
-redis[hiredis]==5.0.7
-httpx==0.27.0
-python-jose[cryptography]==3.3.0
-sentry-sdk[fastapi]==2.5.1
-opentelemetry-api==1.24.0
-opentelemetry-sdk==1.24.0
-opentelemetry-instrumentation-fastapi==0.45b0
-opentelemetry-exporter-otlp==1.24.0
-structlog==24.2.0
+# --- Web framework ---
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+pydantic==2.10.4
+pydantic-settings==2.7.0
+
+# --- Persistence ---
+sqlalchemy[asyncio]==2.0.36
+asyncpg==0.30.0
+alembic==1.14.0
+neo4j==5.27.0
+redis[hiredis]==5.2.1
+
+# --- HTTP / auth ---
+httpx==0.28.1
+# cryptography is pinned explicitly: python-jose's extra leaves it floating, and
+# a fresh resolve picks a version whose removed APIs break RS256 verification —
+# which fails the WebSocket auth tests on a clean install while passing locally.
+python-jose[cryptography]==3.4.0
+cryptography==51.0.1
+python-multipart==0.0.20
+
+# --- Export ---
+boto3==1.35.90
+reportlab==4.2.5
+
+# --- Tasks ---
 celery[redis]==5.4.0
-python-multipart==0.0.9
+
+# --- Observability ---
+prometheus-client==0.21.1
+structlog==24.4.0
+sentry-sdk[fastapi]==2.19.2
+opentelemetry-api==1.29.0
+opentelemetry-sdk==1.29.0
+opentelemetry-instrumentation-fastapi==0.50b0
+opentelemetry-exporter-otlp==1.29.0
+
+# --- Local packages (installed from the repo, not PyPI) ---
+#   pip install -e packages/shared-types -e packages/llm-client -e packages/llm-prompts

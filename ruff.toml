@@ -1,0 +1,67 @@
+# Lint configuration.
+#
+# The rule set is deliberately broad: the original codebase shipped with undefined
+# names, unused imports, deprecated datetime calls and silent exception handling,
+# and CI is the only thing that keeps those from coming back.
+
+line-length = 100
+target-version = "py312"
+
+[lint]
+select = [
+    "E",     # pycodestyle errors
+    "W",     # pycodestyle warnings
+    "F",     # pyflakes — catches undefined names, the class of bug that shipped
+    "I",     # import sorting
+    "UP",    # pyupgrade — catches datetime.utcnow and friends
+    "B",     # bugbear
+    "C4",    # comprehensions
+    "SIM",   # simplify
+    "S",     # bandit security rules
+    "DTZ",   # timezone-aware datetimes
+    "RUF",   # ruff-specific
+    # Implicit string concatenation (M19). ISC001 is deliberately NOT selected:
+    # it is the one ISC rule that conflicts with the formatter — `ruff format`
+    # collapses long lines into single-line implicit concatenation, so the two
+    # tools would fight and ruff prints a "rules may cause conflicts when used
+    # with the formatter" warning on every run. ISC003 (explicit concatenation)
+    # has no such conflict and is kept.
+    "ISC003",
+    "PIE",
+]
+ignore = [
+    # A blind except is correct at a process boundary (a Celery task, a request
+    # handler, a health probe) where the alternative is losing the work item.
+    # Those sites log with context and are individually reviewed.
+    "BLE001",
+    # `except Exception: pass` is flagged separately by S110 and handled below.
+    "E501",   # line length is enforced by the formatter, not the linter
+    "S101",   # asserts are used in tests
+    "S104",   # binding 0.0.0.0 is required inside a container
+    "RUF012", # mutable class attrs are fine on pydantic models
+    # `class X(str, Enum)` is the established Pydantic pattern and serialises
+    # predictably; StrEnum would be a behavioural change for no gain here.
+    "UP042",
+    "SIM105", # contextlib.suppress hides intent at best-effort boundaries
+]
+
+[lint.per-file-ignores]
+"tests/**" = ["S", "DTZ", "SIM", "C408", "B007", "RUF007", "B905"]
+"eval/**" = ["S", "DTZ", "E402", "C416"]  # sys.path setup precedes imports
+"api/app/main.py" = ["S110"]        # health probe swallows by design
+"workers/workers/utils/pubsub.py" = ["S110"]  # best-effort WS fanout, now logged
+"workers/workers/utils/s3.py" = ["S110"]
+# `raise self.retry(exc=exc)` re-raises Celery's own Retry signal; chaining it
+# with `from exc` obscures the retry semantics Celery relies on.
+"workers/workers/tasks/*" = ["B904"]
+"tests/conftest.py" = ["E402"]  # sys.path must be set before the imports below
+# These are development defaults, deliberately weak so `docker compose up` works
+# out of the box. Settings._production_guards refuses to start in production while
+# any of them are still in place, which is the control that actually matters.
+"api/app/config.py" = ["S105"]
+# Prompt prose uses typographic en dashes deliberately ("0.0-1.0" reads worse).
+"packages/llm-prompts/rhm_llm_prompts/prompts.py" = ["RUF001"]
+"packages/llm-prompts/rhm_llm_prompts/prompts_v2.py" = ["RUF001"]
+
+[lint.isort]
+known-first-party = ["app", "workers", "rhm_shared_types", "rhm_llm_client", "rhm_llm_prompts"]

@@ -1,0 +1,83 @@
+# Rabbit Hole Mapper — Celery worker (crawl queue) on Fly.io.
+#
+# Deploy from the REPOSITORY ROOT:
+#
+#   fly deploy . --config deploy/worker.fly.toml
+#
+# Same build-context rule as deploy/api.fly.toml: workers/Dockerfile COPYs
+# workers/ and packages/ from the repo root, so the context must be the root.
+#
+# Before the first deploy:
+#   fly apps create rhm-worker
+#   fly secrets set --app rhm-worker \
+#       SYNC_DATABASE_URL=postgresql://... \
+#       NEO4J_URI=bolt+s://... NEO4J_PASSWORD=... \
+#       CELERY_BROKER_URL=redis://.../1 CELERY_RESULT_BACKEND=redis://.../2 \
+#       QDRANT_URL=https://... QDRANT_API_KEY=... \
+#       S3_ENDPOINT=https://... S3_ACCESS_KEY=... S3_SECRET_KEY=... \
+#       ANTHROPIC_API_KEY=... EMBEDDING_PROVIDER=... VOYAGE_API_KEY=... \
+#       SERPER_API_KEY=... REDDIT_CLIENT_ID=... REDDIT_CLIENT_SECRET=...
+#
+# This app runs ONE process group (crawl). The extraction and contradiction
+# queues are separate apps or separate process groups — see
+# deploy/RUNBOOK.md § Scaling workers per queue. Do not put all three queues in
+# one process group: a slow crawl would then block contradiction adjudication,
+# which is the whole reason the queues are split.
+
+app = "rhm-worker"
+primary_region = "bom"
+kill_signal = "SIGTERM"
+# Celery's warm shutdown finishes the task in hand before exiting. Crawls can
+# take minutes, so this is generous on purpose: a SIGKILL mid-crawl leaves the
+# task to be redelivered (task_acks_late=True), which costs a duplicate fetch.
+kill_timeout = "120s"
+
+[build]
+  dockerfile = "workers/Dockerfile"
+
+# No [http_service] block: a worker has no inbound traffic, no health-checkable
+# HTTP port, and must never be stopped for idleness. Fly runs it as a plain
+# long-lived machine.
+[processes]
+  # -Q crawl              the queue this process owns
+  # -c 4                  four task slots (matches docker-compose.yml)
+  # -O fair               fair scheduling: with prefetch_multiplier=1 and
+  #                       long-running crawls, the default order starves tasks
+  # --max-tasks-per-child recycle the process periodically, so a leak in
+  #                       trafilatura/Playwright does not grow for weeks
+  crawl = "celery -A workers.celery_app worker -Q crawl -c 4 -O fair --loglevel=info --max-tasks-per-child=200"
+
+[env]
+  ENVIRONMENT = "production"
+  DEBUG = "false"
+  NEO4J_USER = "neo4j"
+  QDRANT_COLLECTION = "claims"
+  S3_BUCKET = "rabbithole-blobs"
+  S3_REGION = "us-east-1"
+  REDDIT_USER_AGENT = "RabbitHoleMapper/1.0"
+  # Celery runs as the non-root `appuser` (see workers/Dockerfile), so the
+  # root escape hatch must stay off. NOTE: Celery tests this for truthiness, and
+  # the string "false" is truthy — so it is left UNSET rather than set to a
+  # string. Setting it at all would *enable* running as root.
+  # C_FORCE_ROOT is deliberately not set.
+
+[[vm]]
+  # Crawling is CPU-bound (trafilatura parsing, Chromium for the JS fallback),
+  # so this queue gets dedicated CPU rather than a shared slice.
+  size = "performance-1x"
+  memory = "1gb"
+
+# Scaling:
+#   fly scale count crawl=1 --app rhm-worker    # machines for the crawl process group
+#   fly scale count crawl=3 --app rhm-worker    # three crawlers, three queues drained in parallel
+# There is no minimum beyond 1 machine: an auto-stopped worker would leave the
+# crawl queue silently filling up. Never add auto_stop_machines here.
+#
+# Adding the other queues as process groups (alternative to separate apps):
+#   [processes]
+#     crawl        = "celery -A workers.celery_app worker -Q crawl -c 4 -O fair --loglevel=info"
+#     extraction   = "celery -A workers.celery_app worker -Q extraction -c 2 -O fair --loglevel=info"
+#     contradiction = "celery -A workers.celery_app worker -Q contradiction -c 2 -O fair --loglevel=info"
+# then `fly scale count crawl=1 extraction=1 contradiction=1 --app rhm-worker`.
+# Separate apps are preferred: each queue then gets its own VM size, restart
+# history and metrics.

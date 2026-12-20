@@ -1,0 +1,30 @@
+# Grafana datasource provisioning — mounted at
+# /etc/grafana/provisioning/datasources/prometheus.yml by
+# infra/docker/docker-compose.prod.yml.
+#
+# The `uid` is load-bearing: infra/grafana/dashboards/rhm-overview.json selects
+# its datasource with uid "${DS_PROMETHEUS}", whose template variable defaults to
+# exactly this uid. Change one without the other and every panel goes empty.
+
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    uid: prometheus
+    type: prometheus
+    access: proxy
+    # Service name on the compose network, not localhost: Grafana runs in its
+    # own container.
+    url: http://prometheus:9090
+    isDefault: true
+    editable: false
+    jsonData:
+      # Matches the API job's 10s scrape interval in infra/prometheus/prometheus.yml.
+      # Grafana uses this to pick sensible $__rate_interval values; a value
+      # smaller than the real scrape interval produces spiky, misleading rates.
+      timeInterval: 10s
+      httpMethod: POST
+      # Never let a browser hit Prometheus directly — always proxy through Grafana.
+      prometheusType: Prometheus
+      prometheusVersion: 2.55.1
+      exemplarTraceIdDestinations: []

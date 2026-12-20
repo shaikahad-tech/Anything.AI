@@ -1,0 +1,98 @@
+# Rabbit Hole Mapper — API on Fly.io.
+#
+# Deploy from the REPOSITORY ROOT, not from this directory:
+#
+#   fly deploy . --config deploy/api.fly.toml
+#
+# The positional "." is load-bearing: the API image is built with the repo root
+# as its build context, because api/Dockerfile does
+#   COPY api/requirements.txt ... COPY packages/shared-types ...
+# and packages/ is a sibling of api/. Deploying with the build context set to
+# deploy/ fails at the first COPY. If your flyctl resolves `dockerfile` relative
+# to this file rather than to the working directory, change it to
+# "../api/Dockerfile" — nothing else in this file needs to change.
+#
+# Before the first deploy:
+#   fly apps create rhm-api
+#   fly postgres attach / fly redis create   (or point at managed services)
+#   fly secrets set --app rhm-api \
+#       SECRET_KEY=... \
+#       CLERK_SECRET_KEY=... \
+#       CLERK_ISSUER=... \
+#       DATABASE_URL=postgresql+asyncpg://... \
+#       SYNC_DATABASE_URL=postgresql://... \
+#       NEO4J_URI=bolt+s://... NEO4J_USER=neo4j NEO4J_PASSWORD=... \
+#       REDIS_URL=redis://... CELERY_BROKER_URL=redis://.../1 CELERY_RESULT_BACKEND=redis://.../2 \
+#       QDRANT_URL=https://... QDRANT_API_KEY=... \
+#       S3_ENDPOINT=https://... S3_ACCESS_KEY=... S3_SECRET_KEY=... \
+#       ANTHROPIC_API_KEY=... EMBEDDING_PROVIDER=... VOYAGE_API_KEY=...
+#
+# Everything below [env] is NON-SECRET. Secrets are never written into this file:
+# it is committed, and a committed secret is a leaked secret.
+
+app = "rhm-api"
+primary_region = "bom"          # Mumbai. Move the app, not just the region, if data residency changes.
+kill_signal = "SIGTERM"
+kill_timeout = "30s"            # uvicorn drains in-flight requests on SIGTERM
+
+[build]
+  dockerfile = "api/Dockerfile"
+
+[deploy]
+  # Runs in a throwaway machine built from the same image, BEFORE the new
+  # version takes traffic. If the migration fails, the deploy aborts and the old
+  # machines keep serving — which is exactly what you want.
+  release_command = "alembic upgrade head"
+  strategy = "rolling"
+  wait_timeout = "5m"
+
+[env]
+  ENVIRONMENT = "production"    # api/app/config.py enforces the production guards on this
+  DEBUG = "false"               # must stay "false": production + DEBUG=true refuses to boot
+  # Non-secret topology. Hostnames are Fly private networking (*.internal) or
+  # managed-service endpoints; credentials for all of these live in fly secrets.
+  PORT = "8000"
+  CORS_ORIGINS = '["https://app.rabbithole.example"]'
+  NEO4J_USER = "neo4j"
+  QDRANT_COLLECTION = "claims"
+  S3_BUCKET = "rabbithole-blobs"
+  S3_REGION = "us-east-1"
+  RATE_LIMIT_ENABLED = "true"
+  MAX_COST_PER_RABBIT_HOLE = "2.0"
+  # Leave API_WORKERS at 1 on Fly: each machine is a single uvicorn process, and
+  # horizontal scaling is done with machines (fly scale count), not workers.
+  # More than one uvicorn worker per machine splits the Prometheus registry and
+  # makes /metrics report whichever worker answered the scrape.
+
+[http_service]
+  internal_port = 8000          # the port uvicorn binds inside the machine
+  force_https = true            # redirect 80 -> 443
+  auto_stop_machines = "stop"   # stop idle machines ...
+  auto_start_machines = true    # ... and wake them on the next request
+  min_machines_running = 1      # never scale to zero: /health must answer and
+                                # Prometheus must be able to scrape
+  processes = ["app"]
+
+  [http_service.concurrency]
+    type = "requests"
+    soft_limit = 100            # above this, Fly starts another machine
+    hard_limit = 200            # above this, requests queue at the proxy
+
+  # Health check hits the real /health endpoint, which probes Neo4j and reports
+  # the resolved LLM provider — not a bare "is the process alive" check.
+  [[http_service.checks]]
+    grace_period = "20s"
+    interval = "15s"
+    timeout = "5s"
+    method = "GET"
+    path = "/health"
+
+[[vm]]
+  size = "shared-cpu-2x"
+  memory = "1gb"
+
+# Scaling, once deployed:
+#   fly scale count 2 --app rhm-api          # two machines in the primary region
+#   fly scale vm shared-cpu-4x --memory 2gb  # bigger machine instead
+# Minimum is 1 machine (min_machines_running above); there is no hard maximum —
+# concurrency.soft_limit is what adds machines under load.

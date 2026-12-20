@@ -1,0 +1,26 @@
+# Grafana dashboard provisioning — mounted at
+# /etc/grafana/provisioning/dashboards/dashboards.yml by
+# infra/docker/docker-compose.prod.yml.
+#
+# Every *.json in /var/lib/grafana/dashboards (mounted read-only from
+# infra/grafana/dashboards) is loaded as a dashboard on startup and re-read every
+# 30 seconds, so editing the JSON and restarting Grafana is enough — no clicking
+# through the UI, and no dashboards that exist only in one container's database.
+
+apiVersion: 1
+
+providers:
+  - name: rhm-dashboards
+    orgId: 1
+    folder: Rabbit Hole Mapper
+    folderUid: rhm
+    type: file
+    # Keep the file on disk as the source of truth: edits made in the UI are not
+    # saved back, and a deleted JSON removes the dashboard on the next scan.
+    allowUiUpdates: false
+    disableDeletion: false
+    updateIntervalSeconds: 30
+    options:
+      path: /var/lib/grafana/dashboards
+      # The dashboards directory is flat; do not derive folders from subpaths.
+      foldersFromFilesStructure: false

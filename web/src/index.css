@@ -1,0 +1,493 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* ==========================================================================
+   Tokens
+   --------------------------------------------------------------------------
+   Declared as space-separated RGB channels so Tailwind's `<alpha-value>`
+   modifier works on every token (`border-danger/40`). One place, one name.
+
+   Surface ladder — canvas sits one step below chrome:
+     canvas  #0B0B0E   the graph plane and the page backdrop
+     base    #111113   app shell, inset wells, code blocks
+     surface #18191B   rails, headers, cards
+     raised  #212225   inputs, buttons, node bodies
+     lift    #26282B   hover of a raised element
+
+   One accent (indigo) for interaction and selection only. Danger is reserved
+   for contradictions, destructive actions and failed verification.
+   ========================================================================== */
+
+:root {
+  --ch-canvas: 11 11 14;
+  --ch-base: 17 17 19;
+  --ch-surface: 24 25 27;
+  --ch-raised: 33 34 37;
+  --ch-lift: 38 40 43;
+
+  --ch-line: 42 44 49;
+  --ch-line-strong: 53 56 62;
+  --ch-line-bright: 74 79 87;
+
+  --ch-ink: 237 238 240;
+  --ch-muted: 139 143 152;
+
+  --ch-accent: 62 99 221;
+  --ch-accent-quiet: 158 177 255;
+  --ch-danger: 229 72 77;
+  --ch-warning: 232 179 58;
+  --ch-success: 48 164 108;
+
+  --ch-chip: 42 42 42;
+  --ch-chip-strong: 31 31 31;
+
+  /* Inline-style aliases — a few components set colour from JS (node borders,
+     selection glow) and read these instead of duplicating hex values. */
+  --color-canvas: #0b0b0e;
+  --color-base: #111113;
+  --color-surface: #18191b;
+  --color-raised: #212225;
+  --color-line: #2a2c31;
+  --color-ink: #edeef0;
+  --color-muted: #8b8f98;
+  --color-accent: #3e63dd;
+  --color-accent-quiet: #9eb1ff;
+  --color-danger: #e5484d;
+
+  /* The single focus ring. 2px of accent-quiet at 2px offset clears every
+     surface in the ladder, including a selected node on the canvas. */
+  --focus-ring: #9eb1ff;
+  --accent-ring: rgb(158 177 255 / 0.32);
+
+  /* Motion contract. */
+  --dur-focus: 180ms;
+  --dur-panel-in: 220ms;
+  --dur-panel-out: 140ms;
+  --dur-draw: 480ms;
+  --dur-pulse: 400ms;
+  --stagger-step: 34ms;
+
+  color-scheme: dark;
+}
+
+/* ==========================================================================
+   Base
+   ========================================================================== */
+
+@layer base {
+  *,
+  *::before,
+  *::after {
+    border-color: rgb(var(--ch-line));
+  }
+
+  html {
+    background-color: rgb(var(--ch-canvas));
+    -webkit-text-size-adjust: 100%;
+    text-size-adjust: 100%;
+  }
+
+  body {
+    margin: 0;
+    min-height: 100dvh;
+    background-color: rgb(var(--ch-base));
+    color: rgb(var(--ch-ink));
+    font-family: theme('fontFamily.sans');
+    font-size: 14px;
+    line-height: 22px;
+    font-weight: 400;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+  }
+
+  #root {
+    min-height: 100dvh;
+    isolation: isolate;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4 {
+    margin: 0;
+    font-weight: 600;
+    text-wrap: balance;
+  }
+
+  p {
+    margin: 0;
+    text-wrap: pretty;
+  }
+
+  ul,
+  ol {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  button,
+  input,
+  select,
+  textarea {
+    font: inherit;
+    color: inherit;
+  }
+
+  button {
+    background: none;
+    border: 0;
+    cursor: pointer;
+  }
+
+  button:disabled {
+    cursor: not-allowed;
+  }
+
+  a {
+    color: inherit;
+    text-decoration: none;
+  }
+
+  /* One focus indicator for the whole app. `:focus-visible` keeps it off a
+     mouse click, and the ring is drawn with `outline` so it never shifts
+     layout and never gets clipped by an overflow container. */
+  :focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 2px;
+    border-radius: inherit;
+  }
+
+  :focus:not(:focus-visible) {
+    outline: none;
+  }
+
+  /* Programmatic focus targets (`<main id="main" tabIndex={-1}>`) should not
+     draw the ring — they are not interactive. */
+  [tabindex='-1']:focus {
+    outline: none;
+  }
+
+  ::selection {
+    background-color: rgb(var(--ch-accent) / 0.4);
+    color: rgb(var(--ch-ink));
+  }
+
+  /* Firefox */
+  * {
+    scrollbar-color: rgb(var(--ch-line-strong)) transparent;
+    scrollbar-width: thin;
+  }
+
+  /* Chromium / WebKit */
+  ::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    background-color: rgb(var(--ch-line-strong));
+    border: 2px solid transparent;
+    border-radius: 999px;
+    background-clip: content-box;
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    background-color: rgb(var(--ch-line-bright));
+    background-clip: content-box;
+  }
+
+  /* Live-updating numbers and every mono metric column: fixed-width digits
+     stop the layout twitching when a count changes. */
+  .tnum {
+    font-variant-numeric: tabular-nums;
+    font-feature-settings: 'tnum' 1;
+  }
+
+  hr {
+    border: 0;
+    border-top: 1px solid rgb(var(--ch-line));
+  }
+}
+
+/* ==========================================================================
+   Components
+   ========================================================================== */
+
+@layer components {
+  /* Skip link: off-canvas until focused, then a real control in the corner. */
+  .skip-link {
+    position: fixed;
+    top: 8px;
+    left: 8px;
+    z-index: 100;
+    transform: translateY(-200%);
+    border-radius: 6px;
+    border: 1px solid rgb(var(--ch-line-strong));
+    background-color: rgb(var(--ch-surface));
+    padding: 6px 12px;
+    font-size: 13px;
+    line-height: 20px;
+    color: rgb(var(--ch-ink));
+    transition: transform var(--dur-focus) cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .skip-link:focus-visible {
+    transform: translateY(0);
+  }
+
+  /* Long-form reading measure, capped per the design contract. */
+  .measure {
+    max-width: 68ch;
+  }
+}
+
+/* ==========================================================================
+   Graph choreography
+   --------------------------------------------------------------------------
+   Every animation here animates opacity, transform or stroke-dashoffset only.
+   `--draw-delay` and `--enter-delay` are set per element from React so the
+   stagger lives in data, not in one keyframe per index.
+   ========================================================================== */
+
+/* Edge draw-on: the path carries `pathLength={1}`, so a dash array of 1 is the
+   whole edge and animating the offset from 1 to 0 draws it. The dash array
+   never changes, so nothing reflows. */
+.rhm-edge-draw {
+  stroke-dasharray: 1;
+  stroke-dashoffset: 1;
+  animation: rhm-draw var(--dur-draw) cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  animation-delay: var(--draw-delay, 0ms);
+}
+
+@keyframes rhm-draw {
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+/* Contradiction edges are dashed at rest — the dash pattern is the signal, not
+   an animation, so it survives reduced-motion untouched. */
+.rhm-dash {
+  stroke-dasharray: 5 4;
+  stroke-dashoffset: 0;
+}
+
+.rhm-node-enter {
+  animation: rhm-node-in var(--dur-panel-in) cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation-delay: var(--enter-delay, 0ms);
+}
+
+@keyframes rhm-node-in {
+  from {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+/* Arrival pulse — a node that landed over the socket, played once. */
+.rhm-node-pulse {
+  animation: rhm-pulse var(--dur-pulse) ease-out 1;
+}
+
+@keyframes rhm-pulse {
+  0% {
+    box-shadow: 0 0 0 0 rgb(158 177 255 / 0.5);
+  }
+  100% {
+    box-shadow: 0 0 0 10px rgb(158 177 255 / 0);
+  }
+}
+
+.rhm-breathe {
+  animation: rhm-breathe 1.6s ease-in-out infinite;
+}
+
+@keyframes rhm-breathe {
+  0%,
+  100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+.rhm-marquee-in {
+  animation: rhm-marquee-in var(--dur-panel-in) cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes rhm-marquee-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* ==========================================================================
+   React Flow surface
+   --------------------------------------------------------------------------
+   React Flow ships a light theme; these rules keep its chrome inside our
+   surface ladder instead of overriding it class by class in JSX.
+   ========================================================================== */
+
+.react-flow {
+  --xy-background-color: rgb(var(--ch-canvas));
+  --xy-edge-stroke-default: rgb(var(--ch-line-bright));
+  --xy-edge-stroke-width-default: 1.2;
+  --xy-node-border-radius-default: 10px;
+  background-color: rgb(var(--ch-canvas));
+}
+
+.react-flow__node {
+  /* The node body draws its own border, radius and shadow. */
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  padding: 0;
+  font-size: 13px;
+  color: rgb(var(--ch-ink));
+}
+
+.react-flow__node:focus-visible,
+/* React Flow ships `.react-flow__node.selectable:focus, …:focus-visible {
+   outline: none }` at specificity (0,3,0), which beat the (0,2,0) rule above, so
+   a keyboard user could Tab into the graph and see no focus at all. Matching
+   the specificity here wins the cascade: index.css is imported after the
+   library stylesheet. */
+.react-flow__node.selectable:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 3px;
+}
+
+.react-flow__handle {
+  width: 6px;
+  height: 6px;
+  min-width: 6px;
+  min-height: 6px;
+  border: 0;
+  background: rgb(var(--ch-line-bright));
+  opacity: 0;
+  pointer-events: none;
+}
+
+.react-flow__edge-path {
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.react-flow__edge.selected .react-flow__edge-path,
+.react-flow__edge:focus .react-flow__edge-path {
+  outline: none;
+}
+
+.react-flow__controls {
+  box-shadow: none;
+  border: 1px solid rgb(var(--ch-line));
+  border-radius: 8px;
+  overflow: hidden;
+  background-color: rgb(var(--ch-surface));
+}
+
+.react-flow__controls-button {
+  width: 26px;
+  height: 26px;
+  border: 0;
+  border-bottom: 1px solid rgb(var(--ch-line));
+  background-color: rgb(var(--ch-surface));
+  color: rgb(var(--ch-muted));
+  transition: background-color var(--dur-focus) ease-out, color var(--dur-focus) ease-out;
+}
+
+.react-flow__controls-button:last-child {
+  border-bottom: 0;
+}
+
+.react-flow__controls-button:hover {
+  background-color: rgb(var(--ch-lift));
+  color: rgb(var(--ch-ink));
+}
+
+.react-flow__controls-button svg {
+  fill: currentColor;
+}
+
+.react-flow__minimap {
+  border: 1px solid rgb(var(--ch-line));
+  border-radius: 8px;
+  overflow: hidden;
+  background-color: rgb(var(--ch-base));
+}
+
+.react-flow__attribution {
+  display: none;
+}
+
+/* ==========================================================================
+   Native dialog
+   ========================================================================== */
+
+dialog::backdrop {
+  background-color: rgb(11 11 14 / 0.72);
+  backdrop-filter: blur(2px);
+}
+
+dialog[open] {
+  animation: rhm-marquee-in var(--dur-panel-in) cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* ==========================================================================
+   Reduced motion
+   --------------------------------------------------------------------------
+   Collapse every animation to opacity at 120ms, drop the stagger and the
+   draw-on. JS-side springs are skipped separately via `usePrefersReducedMotion`.
+   ========================================================================== */
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 120ms !important;
+    animation-delay: 0ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 120ms !important;
+    scroll-behavior: auto !important;
+  }
+
+  .rhm-edge-draw {
+    stroke-dasharray: none;
+    stroke-dashoffset: 0;
+    animation: none;
+  }
+
+  .rhm-node-enter,
+  .rhm-node-pulse,
+  .rhm-breathe,
+  .rhm-marquee-in,
+  dialog[open] {
+    animation: rhm-fade-only 120ms ease-out both;
+  }
+
+  @keyframes rhm-fade-only {
+    from {
+      opacity: 0;
+    }
+    to {
+      opacity: 1;
+    }
+  }
+}

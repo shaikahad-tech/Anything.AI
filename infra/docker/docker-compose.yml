@@ -1,103 +1,152 @@
-version: "3.9"
+# Rabbit Hole Mapper — development stack.
+#
+# Run from this directory:  docker compose up -d
+#
+# Paths are relative to the repo root, because the build context is the root
+# (the API and workers both need packages/). The previous version of this file
+# pointed at an `apps/` layout that does not exist, so nothing built at all.
+
+name: rabbit-hole-mapper
 
 services:
-  # ─── Databases ───────────────────────────────────────────────────────────────
+  # ─── Datastores ────────────────────────────────────────────────────────────
 
   postgres:
     image: postgres:16-alpine
     restart: unless-stopped
     environment:
-      POSTGRES_USER: rhm
-      POSTGRES_PASSWORD: rhm
-      POSTGRES_DB: rabbithole
+      POSTGRES_USER: ${POSTGRES_USER:-rhm}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-rhm}
+      POSTGRES_DB: ${POSTGRES_DB:-rabbithole}
     ports:
-      - "5432:5432"
+      # Bound to loopback: these are development credentials.
+      - "127.0.0.1:5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U rhm -d rabbithole"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-rhm} -d ${POSTGRES_DB:-rabbithole}"]
       interval: 5s
       timeout: 5s
-      retries: 10
+      retries: 20
 
   neo4j:
     image: neo4j:5.20-community
     restart: unless-stopped
     environment:
-      NEO4J_AUTH: neo4j/rabbitholepass
-      NEO4J_PLUGINS: '["apoc", "graph-data-science"]'
-      NEO4J_dbms_security_procedures_unrestricted: "apoc.*,gds.*"
-      NEO4J_dbms_security_procedures_allowlist: "apoc.*,gds.*"
+      NEO4J_AUTH: neo4j/${NEO4J_PASSWORD:-rabbitholepass}
+      NEO4J_PLUGINS: '["apoc"]'
+      # Explicit allowlist rather than unrestricted apoc.*: apoc.load.* and
+      # apoc.cypher.run* turn any Cypher foothold into SSRF / arbitrary query.
+      NEO4J_dbms_security_procedures_allowlist: >-
+        apoc.help,apoc.meta.*,apoc.text.*,apoc.coll.*,apoc.map.*,apoc.periodic.*
       NEO4J_server_memory_heap_initial__size: "512m"
       NEO4J_server_memory_heap_max__size: "1G"
+      NEO4J_server_memory_pagecache_size: "512m"
     ports:
-      - "7474:7474"  # browser
-      - "7687:7687"  # bolt
+      - "127.0.0.1:7474:7474"
+      - "127.0.0.1:7687:7687"
     volumes:
       - neo4j_data:/data
       - neo4j_logs:/logs
     healthcheck:
-      test: ["CMD-SHELL", "wget -O /dev/null -q http://localhost:7474 || exit 1"]
+      test: ["CMD-SHELL", "wget -qO- http://localhost:7474 >/dev/null || exit 1"]
       interval: 10s
       timeout: 10s
-      retries: 20
+      retries: 30
 
   redis:
     image: redis:7-alpine
     restart: unless-stopped
-    command: redis-server --maxmemory 256mb --maxmemory-policy allkeys-lru
+    # AUTH (audit S6). This broker carries the tenant WebSocket channels and the
+    # Celery queue, so an unauthenticated port 6379 is a full tenant-data read.
+    # ${REDIS_PASSWORD:?...} makes compose abort when the secret is unset, rather
+    # than starting an open broker — a missing secret must never fail open.
+    command: redis-server --maxmemory 256mb --maxmemory-policy allkeys-lru --appendonly yes --requirepass "${REDIS_PASSWORD:?REDIS_PASSWORD must be set (see .env.example)}"
+    environment:
+      # Needed by the healthcheck below: an AUTH-protected server rejects PING.
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD must be set (see .env.example)}
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     volumes:
       - redis_data:/data
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" --no-auth-warning ping | grep -q PONG"]
       interval: 5s
       timeout: 5s
-      retries: 10
+      retries: 20
 
   qdrant:
-    image: qdrant/qdrant:v1.9.4
+    image: qdrant/qdrant:v1.12.4
     restart: unless-stopped
+    # API key (audit S6): the collection holds every tenant's claim embeddings,
+    # and the payload index is queryable without auth otherwise.
+    environment:
+      QDRANT__SERVICE__API_KEY: ${QDRANT_API_KEY:?QDRANT_API_KEY must be set (see .env.example)}
     ports:
-      - "6333:6333"
-      - "6334:6334"
+      - "127.0.0.1:6333:6333"
+      - "127.0.0.1:6334:6334"
     volumes:
       - qdrant_data:/qdrant/storage
     healthcheck:
-      test: ["CMD-SHELL", "curl -sf http://localhost:6333/healthz || exit 1"]
+      test: ["CMD-SHELL", "bash -c ':> /dev/tcp/127.0.0.1/6333' || exit 1"]
       interval: 10s
       timeout: 5s
-      retries: 10
+      retries: 20
 
   minio:
     image: minio/minio:latest
     restart: unless-stopped
     command: server /data --console-address ":9001"
     environment:
-      MINIO_ROOT_USER: minioadmin
-      MINIO_ROOT_PASSWORD: minioadmin
+      MINIO_ROOT_USER: ${S3_ACCESS_KEY:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${S3_SECRET_KEY:-minioadmin}
     ports:
-      - "9000:9000"
-      - "9001:9001"
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
     volumes:
       - minio_data:/data
     healthcheck:
-      test: ["CMD-SHELL", "curl -sf http://localhost:9000/minio/health/live || exit 1"]
+      test: ["CMD-SHELL", "mc ready local || exit 1"]
       interval: 10s
       timeout: 5s
-      retries: 10
+      retries: 20
 
-  # ─── API Gateway ─────────────────────────────────────────────────────────────
+  # One-shot: create the blob bucket. Without this, every S3 upload fails.
+  minio-init:
+    image: minio/mc:latest
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: >
+      /bin/sh -c "
+      mc alias set local http://minio:9000 ${S3_ACCESS_KEY:-minioadmin} ${S3_SECRET_KEY:-minioadmin} &&
+      mc mb --ignore-existing local/${S3_BUCKET:-rabbithole-blobs} &&
+      echo 'bucket ready';
+      "
+    restart: "no"
+
+  # ─── Application ───────────────────────────────────────────────────────────
 
   api:
     build:
-      # Build context is repo root so Dockerfile can COPY packages/
       context: ../..
-      dockerfile: apps/api/Dockerfile
+      dockerfile: api/Dockerfile
     restart: unless-stopped
     env_file:
-      - ../../.env
+      # required: false (Compose >= 2.24) keeps `docker compose up -d` working
+      # on a fresh clone where .env does not exist yet. `make up` bootstraps it.
+      - path: ../../.env
+        required: false
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-rhm}:${POSTGRES_PASSWORD:-rhm}@postgres:5432/${POSTGRES_DB:-rabbithole}
+      SYNC_DATABASE_URL: postgresql://${POSTGRES_USER:-rhm}:${POSTGRES_PASSWORD:-rhm}@postgres:5432/${POSTGRES_DB:-rabbithole}
+      NEO4J_URI: bolt://neo4j:7687
+      REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set}@redis:6379/0
+      CELERY_BROKER_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set}@redis:6379/1
+      CELERY_RESULT_BACKEND: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set}@redis:6379/2
+      QDRANT_URL: http://qdrant:6333
+      QDRANT_API_KEY: ${QDRANT_API_KEY:?QDRANT_API_KEY must be set}
+      S3_ENDPOINT: http://minio:9000
     ports:
       - "8000:8000"
     depends_on:
@@ -109,20 +158,44 @@ services:
         condition: service_healthy
       qdrant:
         condition: service_healthy
-    volumes:
-      - ../../apps/api:/app
-      - ../../packages:/packages
-    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
-
-  # ─── Celery Workers ──────────────────────────────────────────────────────────
+      minio-init:
+        condition: service_completed_successfully
+    command: >
+      sh -c "alembic upgrade head &&
+             exec uvicorn app.main:app --host 0.0.0.0 --port 8000"
 
   worker-crawler:
     build:
       context: ../..
-      dockerfile: apps/workers/Dockerfile
+      dockerfile: workers/Dockerfile
     restart: unless-stopped
     env_file:
-      - ../../.env
+      # required: false (Compose >= 2.24) keeps `docker compose up -d` working
+      # on a fresh clone where .env does not exist yet. `make up` bootstraps it.
+      - path: ../../.env
+        required: false
+    environment:
+      SYNC_DATABASE_URL: postgresql://${POSTGRES_USER:-rhm}:${POSTGRES_PASSWORD:-rhm}@postgres:5432/${POSTGRES_DB:-rabbithole}
+      NEO4J_URI: bolt://neo4j:7687
+      REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set}@redis:6379/0
+      CELERY_BROKER_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set}@redis:6379/1
+      CELERY_RESULT_BACKEND: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set}@redis:6379/2
+      QDRANT_URL: http://qdrant:6333
+      QDRANT_API_KEY: ${QDRANT_API_KEY:?QDRANT_API_KEY must be set}
+      S3_ENDPOINT: http://minio:9000
+      # ── Worker metrics (deploy/RUNBOOK.md § 11) ─────────────────────────────
+      # PROMETHEUS_MULTIPROC_DIR must be set before prometheus_client is
+      # imported, and must be local to THIS container: it is how the prefork
+      # children's counters are merged into one scrape. /tmp is wiped with the
+      # container, which is what you want for counters.
+      PROMETHEUS_MULTIPROC_DIR: /tmp/rhm-prometheus
+      WORKER_METRICS_PORT: "9101"
+    ports:
+      # Loopback-only, for `curl localhost:9101/metrics` during development.
+      # Prometheus scrapes the container port over the compose network; the
+      # host ports differ because every worker listens on 9101 in its own
+      # network namespace.
+      - "127.0.0.1:9101:9101"
     command: celery -A workers.celery_app worker -Q crawl -c 4 --loglevel=info
     depends_on:
       redis:
@@ -131,83 +204,112 @@ services:
         condition: service_healthy
       neo4j:
         condition: service_healthy
-    volumes:
-      - ../../apps/workers:/app
-      - ../../packages:/packages
+      minio-init:
+        condition: service_completed_successfully
 
   worker-extraction:
     build:
       context: ../..
-      dockerfile: apps/workers/Dockerfile
+      dockerfile: workers/Dockerfile
     restart: unless-stopped
     env_file:
-      - ../../.env
+      # required: false (Compose >= 2.24) keeps `docker compose up -d` working
+      # on a fresh clone where .env does not exist yet. `make up` bootstraps it.
+      - path: ../../.env
+        required: false
+    environment:
+      SYNC_DATABASE_URL: postgresql://${POSTGRES_USER:-rhm}:${POSTGRES_PASSWORD:-rhm}@postgres:5432/${POSTGRES_DB:-rabbithole}
+      NEO4J_URI: bolt://neo4j:7687
+      REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set}@redis:6379/0
+      CELERY_BROKER_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set}@redis:6379/1
+      CELERY_RESULT_BACKEND: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set}@redis:6379/2
+      QDRANT_URL: http://qdrant:6333
+      QDRANT_API_KEY: ${QDRANT_API_KEY:?QDRANT_API_KEY must be set}
+      S3_ENDPOINT: http://minio:9000
+      # ── Worker metrics (deploy/RUNBOOK.md § 11) ─────────────────────────────
+      # PROMETHEUS_MULTIPROC_DIR must be set before prometheus_client is
+      # imported, and must be local to THIS container: it is how the prefork
+      # children's counters are merged into one scrape. /tmp is wiped with the
+      # container, which is what you want for counters.
+      PROMETHEUS_MULTIPROC_DIR: /tmp/rhm-prometheus
+      WORKER_METRICS_PORT: "9101"
+    ports:
+      # Loopback-only, for `curl localhost:9102/metrics` during development.
+      # Prometheus scrapes the container port over the compose network; the
+      # host ports differ because every worker listens on 9101 in its own
+      # network namespace.
+      - "127.0.0.1:9102:9101"
     command: celery -A workers.celery_app worker -Q extraction -c 2 --loglevel=info
     depends_on:
       redis:
         condition: service_healthy
-      postgres:
-        condition: service_healthy
       neo4j:
         condition: service_healthy
-    volumes:
-      - ../../apps/workers:/app
-      - ../../packages:/packages
+      qdrant:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
 
   worker-contradiction:
     build:
       context: ../..
-      dockerfile: apps/workers/Dockerfile
+      dockerfile: workers/Dockerfile
     restart: unless-stopped
     env_file:
-      - ../../.env
+      # required: false (Compose >= 2.24) keeps `docker compose up -d` working
+      # on a fresh clone where .env does not exist yet. `make up` bootstraps it.
+      - path: ../../.env
+        required: false
+    environment:
+      SYNC_DATABASE_URL: postgresql://${POSTGRES_USER:-rhm}:${POSTGRES_PASSWORD:-rhm}@postgres:5432/${POSTGRES_DB:-rabbithole}
+      NEO4J_URI: bolt://neo4j:7687
+      REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set}@redis:6379/0
+      CELERY_BROKER_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set}@redis:6379/1
+      CELERY_RESULT_BACKEND: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set}@redis:6379/2
+      QDRANT_URL: http://qdrant:6333
+      QDRANT_API_KEY: ${QDRANT_API_KEY:?QDRANT_API_KEY must be set}
+      # s3.py refuses to fall back to localhost now that M3 is fixed, so this
+      # queue must be told the endpoint even though it rarely writes blobs.
+      S3_ENDPOINT: http://minio:9000
+      # ── Worker metrics (deploy/RUNBOOK.md § 11) ─────────────────────────────
+      # PROMETHEUS_MULTIPROC_DIR must be set before prometheus_client is
+      # imported, and must be local to THIS container: it is how the prefork
+      # children's counters are merged into one scrape. /tmp is wiped with the
+      # container, which is what you want for counters.
+      PROMETHEUS_MULTIPROC_DIR: /tmp/rhm-prometheus
+      WORKER_METRICS_PORT: "9101"
+    ports:
+      # Loopback-only, for `curl localhost:9103/metrics` during development.
+      # Prometheus scrapes the container port over the compose network; the
+      # host ports differ because every worker listens on 9101 in its own
+      # network namespace.
+      - "127.0.0.1:9103:9101"
     command: celery -A workers.celery_app worker -Q contradiction -c 2 --loglevel=info
     depends_on:
       redis:
         condition: service_healthy
       neo4j:
         condition: service_healthy
-    volumes:
-      - ../../apps/workers:/app
-      - ../../packages:/packages
-
-  celery-beat:
-    build:
-      context: ../..
-      dockerfile: apps/workers/Dockerfile
-    restart: unless-stopped
-    env_file:
-      - ../../.env
-    command: celery -A workers.celery_app beat --loglevel=info
-    depends_on:
-      redis:
+      qdrant:
         condition: service_healthy
-
-  flower:
-    image: mher/flower:2.0
-    restart: unless-stopped
-    environment:
-      CELERY_BROKER_URL: redis://redis:6379/1
-    ports:
-      - "5555:5555"
-    depends_on:
-      - redis
-
-  # ─── Frontend ────────────────────────────────────────────────────────────────
+      postgres:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
 
   web:
     build:
-      context: ../../apps/web
-      dockerfile: Dockerfile.dev
+      context: ../../web
+      dockerfile: Dockerfile
     restart: unless-stopped
-    env_file:
-      - ../../.env
+    environment:
+      VITE_API_BASE: http://localhost:8000
     ports:
-      - "3000:3000"
-    volumes:
-      - ../../apps/web:/app
-      - /app/node_modules
-    command: npm run dev
+      - "3000:80"
+    depends_on:
+      - api
 
 volumes:
   postgres_data:
