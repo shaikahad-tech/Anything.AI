@@ -13,21 +13,36 @@ export function HealthBadge() {
   const { state, health, error, refresh } = useHealth();
 
   const online = state === 'ready';
-  const tone = state === 'loading' ? 'bg-line-bright' : online ? 'bg-success' : 'bg-danger';
+  // `degraded` means every required subsystem is up and an optional one is not
+  // (main.py derives the status); it is still serving, so the dot is not red.
+  const degraded = online && health?.status === 'degraded';
+  const tone = state === 'loading' ? 'bg-line-bright' : !online ? 'bg-danger' : degraded ? 'bg-warning' : 'bg-success';
   const label =
     state === 'loading'
       ? 'Checking the API'
       : online
-        ? `API online · v${health?.version ?? '—'}`
+        ? `API ${degraded ? 'degraded' : 'online'} · v${health?.version ?? '—'}`
         : 'API unreachable';
+
+  // Everything the old tooltip claimed as a top-level field now lives in
+  // `checks` — the endpoint never returned `auth` or `neo4j` at the root.
+  const neo4j = health?.checks?.['neo4j']?.ok;
+  const llm = health?.llm ?? {};
+  const provider =
+    typeof llm['provider'] === 'string'
+      ? String(llm['provider'])
+      : typeof llm['model'] === 'string'
+        ? String(llm['model'])
+        : null;
+  const down = health ? Object.entries(health.checks ?? {}).filter(([, check]) => !check.ok).map(([name]) => name) : [];
 
   const detail =
     state === 'loading'
       ? 'Contacting the API.'
       : online
-        ? `Environment ${health?.environment ?? 'unknown'}, auth ${health?.auth ?? 'unknown'}, Neo4j ${
-            health?.neo4j ? 'connected' : 'unavailable'
-          }, LLM ${health?.llm ?? 'unknown'}.`
+        ? `Environment ${health?.environment ?? 'unknown'}, Neo4j ${
+            neo4j === undefined ? 'unknown' : neo4j ? 'connected' : 'unavailable'
+          }, LLM ${provider ?? 'unknown'}${down.length > 0 ? `, down: ${down.join(', ')}` : ''}.`
         : (error ?? 'The API is unreachable.');
 
   return (

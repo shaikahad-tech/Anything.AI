@@ -176,14 +176,36 @@ export interface CredibilityResponse {
   breakdown: CredibilityBreakdown;
 }
 
+/**
+ * One subsystem probe, exactly as `api/app/main.py::_check` builds it.
+ *
+ * `error` is a human-readable string only when `ok` is false; `detail` is free
+ * form (the LLM probe puts `{provider, model}` there).
+ */
+export interface HealthCheck {
+  ok: boolean;
+  required: boolean;
+  error?: string | null;
+  detail?: unknown;
+}
+
+/**
+ * `GET /health` — note the path: it is registered on the app root, *not* under
+ * the `/api/v1` router prefix, and it is unauthenticated by design.
+ *
+ * The endpoint deliberately no longer reports the auth mode (audit C4) and
+ * never had a top-level `neo4j` boolean — both live in `checks` now.
+ */
 export interface HealthResponse {
-  status: string;
+  status: 'ok' | 'degraded' | 'error';
   service: string;
   version: string;
   environment: string;
-  auth: string;
-  neo4j: boolean;
-  llm: string;
+  required: string[];
+  optional: string[];
+  checks: Record<string, HealthCheck>;
+  /** `checks["llm"].detail`, or `{}` when the probe returned nothing. */
+  llm: Record<string, unknown>;
 }
 
 /* -------------------------------------------------------------------------- */

@@ -22,6 +22,9 @@ export interface ChatStore {
   clear: () => void;
 }
 
+/** `ChatRequest.history` is capped at 20 entries by the Pydantic model. */
+const MAX_HISTORY = 20;
+
 let counter = 0;
 function nextId(prefix: string): string {
   counter += 1;
@@ -45,7 +48,11 @@ export const useChatStore = create<ChatStore>()((set, get) => ({
 
     const history: ChatMessage[] = get()
       .turns.filter((turn) => !turn.failed)
-      .map((turn) => ({ role: turn.role, content: turn.content }));
+      .map((turn) => ({ role: turn.role, content: turn.content }))
+      // `ChatRequest.history` is `max_length=20` in models.py; sending the whole
+      // transcript makes the API reject the request with a 422 once a
+      // conversation runs past ten exchanges.
+      .slice(-MAX_HISTORY);
 
     set({
       pending: true,

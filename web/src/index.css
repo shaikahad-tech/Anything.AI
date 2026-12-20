@@ -363,7 +363,13 @@
   color: rgb(var(--ch-ink));
 }
 
-.react-flow__node:focus-visible {
+.react-flow__node:focus-visible,
+/* React Flow ships `.react-flow__node.selectable:focus, …:focus-visible {
+   outline: none }` at specificity (0,3,0), which beat the (0,2,0) rule above, so
+   a keyboard user could Tab into the graph and see no focus at all. Matching
+   the specificity here wins the cascade: index.css is imported after the
+   library stylesheet. */
+.react-flow__node.selectable:focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: 3px;
 }

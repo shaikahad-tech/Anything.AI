@@ -50,6 +50,12 @@ type RequestOptions = {
   method?: 'GET' | 'POST' | 'DELETE';
   body?: unknown;
   signal?: AbortSignal;
+  /**
+   * Skip the `/api/v1` prefix. `/health` is registered on the app root
+   * (`api/app/main.py`), outside every router that carries the prefix, so
+   * requesting `/api/v1/health` 404s.
+   */
+  root?: boolean;
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -72,7 +78,8 @@ function detailFrom(payload: unknown, fallback: string): string {
 }
 
 async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
-  const { method = 'GET', body, signal } = options;
+  const { method = 'GET', body, signal, root = false } = options;
+  const url = root ? `${apiBase()}${path}` : `${apiBase()}/api/v1${path}`;
   const headers = new Headers({ Accept: 'application/json' });
   const token = authToken();
   if (token) headers.set('Authorization', `Bearer ${token}`);
@@ -80,7 +87,7 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
 
   let response: Response;
   try {
-    response = await fetch(`${apiBase()}/api/v1${path}`, {
+    response = await fetch(url, {
       method,
       headers,
       body: body === undefined ? undefined : JSON.stringify(body),
@@ -118,8 +125,9 @@ function q(value: string): string {
 }
 
 export const api = {
+  /** `GET /health` is on the app root, not under `/api/v1`. */
   health(signal?: AbortSignal): Promise<HealthResponse> {
-    return request<HealthResponse>('/health', { signal });
+    return request<HealthResponse>('/health', { signal, root: true });
   },
 
   listHoles(signal?: AbortSignal): Promise<RabbitHoleResponse[]> {

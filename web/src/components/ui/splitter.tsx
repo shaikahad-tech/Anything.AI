@@ -73,11 +73,11 @@ export function Splitter({
         break;
       case 'Home':
         event.preventDefault();
-        onChange(max);
+        onChange(min);
         break;
       case 'End':
         event.preventDefault();
-        onChange(min);
+        onChange(max);
         break;
       default:
         break;

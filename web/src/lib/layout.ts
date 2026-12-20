@@ -439,7 +439,14 @@ export function forceLayout(
  * node is dropped near the centroid of its neighbours (or the graph centroid
  * when it has none), on a small deterministic spiral, and left there until
  * someone presses **Relayout**.
+ *
+ * The first offset used to be a single 70–130px hop in a hash-chosen direction,
+ * which is inside a node body (up to 200px wide), so a streaming crawl dropped
+ * new nodes on top of existing ones and hid both labels. Each candidate is now
+ * rejected while it lands within `MIN_NODE_GAP` of anything already placed.
  */
+const MIN_NODE_GAP = 190;
+
 export function placeNearCentroid(
   positions: Record<string, Point>,
   neighbours: string[],
@@ -470,11 +477,35 @@ export function placeNearCentroid(
   }
 
   const hash = hashId(id);
-  const angle = ((hash % 6283) / 6283) * Math.PI * 2;
-  const distance = 70 + (hash % 60);
+  const baseAngle = ((hash % 6283) / 6283) * Math.PI * 2;
+  const placed = Object.entries(positions)
+    .filter(([key]) => key !== id)
+    .map(([, point]) => point);
 
-  return {
-    x: Math.round((x + Math.cos(angle) * distance) * 10) / 10,
-    y: Math.round((y + Math.sin(angle) * distance) * 10) / 10,
-  };
+  const free = (point: Point): boolean =>
+    placed.every((other) => Math.hypot(other.x - point.x, other.y - point.y) >= MIN_NODE_GAP);
+
+  let candidate: Point = { x, y };
+  let best: Point = candidate;
+  let bestGap = -1;
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    const angle = baseAngle + attempt * (Math.PI / 3);
+    // Stay close to the neighbours: 70–130px, widening by 45px a step.
+    const distance = 70 + (hash % 60) + attempt * 45;
+    candidate = {
+      x: Math.round((x + Math.cos(angle) * distance) * 10) / 10,
+      y: Math.round((y + Math.sin(angle) * distance) * 10) / 10,
+    };
+    if (free(candidate)) return candidate;
+    // Otherwise remember the least-crowded hop rather than stacking on the centre.
+    const gap = placed.reduce(
+      (min, other) => Math.min(min, Math.hypot(other.x - candidate.x, other.y - candidate.y)),
+      Number.POSITIVE_INFINITY,
+    );
+    if (gap > bestGap) {
+      bestGap = gap;
+      best = candidate;
+    }
+  }
+  return best;
 }

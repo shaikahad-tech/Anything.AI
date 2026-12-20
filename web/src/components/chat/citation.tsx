@@ -2,8 +2,22 @@ import type { Citation } from '@/api/types';
 import { cn } from '@/lib/cn';
 import { Tooltip } from '@/components/ui/tooltip';
 
-const VERIFIED_LABEL = 'Verified against the retrieved evidence';
-const UNVERIFIED_LABEL = 'Not found in retrieved evidence';
+// `Citation.verified` is `resolved AND supports_claim` (api/app/services/rag.py
+// `CitationVerdict`), so a false value covers two different failures: the id
+// never resolved, or it resolved to a claim that does not bear on the sentence
+// it was attached to. The copy says both rather than claiming "not found".
+const VERIFIED_LABEL = 'Verified: resolves to a retrieved claim that supports this sentence';
+const UNVERIFIED_LABEL =
+  'Unverified: the id did not resolve to a retrieved claim, or does not support the sentence it cites';
+
+/**
+ * The same citation grammar the RAG service parses back out of an answer:
+ * `[claim:<id>]`, `[ claim : <id> ]`, and one marker carrying several ids
+ * separated by commas and/or whitespace (`[claim:a, b]`). A single-id regex
+ * silently leaves the multi-id form on screen as literal text.
+ */
+const CITATION_RE = /\[\s*claim\s*:\s*([^\]]+)\]/gi;
+const CITATION_ID_SPLIT_RE = /[,\s]+/;
 
 /**
  * An inline citation chip. The verified flag is the API's `citations[].verified`
@@ -52,38 +66,41 @@ export function CitationChip({ citation }: { citation: Citation }) {
 /** Renders an answer with its `[claim:abc123]` markers replaced by chips. */
 export function AnswerBody({ content, citations }: { content: string; citations: Citation[] }) {
   const byId = new Map(citations.map((citation) => [citation.claim_id, citation]));
-  const parts: Array<{ key: string; text: string; citation: Citation | null }> = [];
-  const pattern = /\[claim:([A-Za-z0-9_-]+)\]/g;
+  const parts: Array<{ key: string; text: string; ids: string[] }> = [];
   let cursor = 0;
-  let match = pattern.exec(content);
+  let match = CITATION_RE.exec(content);
 
   while (match !== null) {
-    const [whole, id] = match;
+    const [whole, group] = match;
     if (match.index > cursor) {
-      parts.push({ key: `t-${cursor}`, text: content.slice(cursor, match.index), citation: null });
+      parts.push({ key: `t-${cursor}`, text: content.slice(cursor, match.index), ids: [] });
     }
-    if (id) {
-      parts.push({
-        key: `c-${match.index}`,
-        text: whole,
-        citation: byId.get(id) ?? { claim_id: id, verified: false, source_url: null },
-      });
-    }
+    const ids = (group ?? '')
+      .split(CITATION_ID_SPLIT_RE)
+      .map((id) => id.trim())
+      .filter((id) => id.length > 0);
+    // A marker with no ids is left exactly as the model wrote it.
+    parts.push({ key: `c-${match.index}`, text: whole, ids });
     cursor = match.index + whole.length;
-    match = pattern.exec(content);
+    match = CITATION_RE.exec(content);
   }
   if (cursor < content.length) {
-    parts.push({ key: `t-${cursor}`, text: content.slice(cursor), citation: null });
+    parts.push({ key: `t-${cursor}`, text: content.slice(cursor), ids: [] });
   }
 
   return (
     <p className="whitespace-pre-line text-dense text-ink">
       {parts.map((part) =>
-        part.citation ? (
-          <CitationChip key={part.key} citation={part.citation} />
-        ) : (
-          <span key={part.key}>{part.text}</span>
-        ),
+        part.ids.length > 0
+          ? part.ids.map((id) => (
+              <CitationChip
+                key={`${part.key}-${id}`}
+                citation={byId.get(id) ?? { claim_id: id, verified: false, source_url: null }}
+              />
+            ))
+          : part.text.length > 0
+            ? <span key={part.key}>{part.text}</span>
+            : null,
       )}
     </p>
   );

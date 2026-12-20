@@ -41,12 +41,14 @@ export default defineConfig({
     chunkSizeWarningLimit: 900,
     rollupOptions: {
       output: {
-        // React Flow is the heaviest dependency and only the workspace route
-        // needs it; keeping it in its own chunk means the home route never
-        // downloads the graph engine.
+        // React is shared by both routes, so it is grouped once. `@xyflow/react`
+        // is deliberately *not* named here: as a manual chunk it landed in the
+        // entry's preload list, so `index.html` shipped a
+        // `<link rel="modulepreload" href="flow-*.js">` and the home route
+        // downloaded 187 kB of graph engine it never renders. Left to Rollup, it
+        // stays inside the lazy `workspace-page` chunk.
         manualChunks: {
           react: ['react', 'react-dom', 'react-router-dom'],
-          flow: ['@xyflow/react'],
         },
       },
     },
