@@ -3,12 +3,12 @@ Retrieval layer for RAG.
 
 The original implementation was a single flat Qdrant ``search`` call with no
 score floor, no lexical arm and no use of the graph at all — in a product whose
-entire premise is a knowledge graph. This module replaces it with a genuine
-hybrid retriever:
+entire premise is a knowledge graph. This module replaces it with a hybrid
+retriever:
 
-    dense (Qdrant)  ─┐
-    lexical (Neo4j) ─┼─► Reciprocal Rank Fusion ─► graph expansion ─► rerank ─► budget
-    graph 1-hop     ─┘
+    dense (Qdrant)   ─┐
+    lexical (Neo4j)  ─┼─► weighted RRF ─► graph expansion ─► rerank ─► budget
+                     ─┘
 
 Design notes:
 
@@ -20,6 +20,11 @@ Design notes:
   kind of drift that broke this repo once already. REST is stable.
 * **Every score is explainable.** Results carry which arm found them and the
   fused score, so a bad answer can be debugged.
+
+Tuning here is not guesswork: ``eval/`` measures recall@k, MRR, nDCG and citation
+precision against a golden set, with ablation flags for each arm. Three choices
+below were changed because that harness proved them harmful — see
+``eval/REPORT.md`` and the constants they replaced.
 """
 
 from __future__ import annotations
@@ -37,7 +42,8 @@ log = structlog.get_logger(__name__)
 COLLECTION_NAME = "claims"
 VECTOR_NAME = ""  # unnamed default vector
 
-# Retrieval tuning. Exposed as module constants so tests can reason about them.
+# Retrieval tuning. Exposed as module constants so tests and the eval harness can
+# reason about them.
 DENSE_LIMIT = 30
 LEXICAL_LIMIT = 30
 DENSE_SCORE_FLOOR = 0.25
@@ -45,6 +51,85 @@ RRF_K = 60
 GRAPH_EXPANSION_SEEDS = 6
 GRAPH_EXPANSION_PER_SEED = 4
 FINAL_K = 12
+
+# --- Fixes driven by eval/REPORT.md ----------------------------------------
+#
+# 1. Per-arm RRF weights. An unweighted vote let a graph neighbour outrank the
+#    dense arm's rank-1 hit, which cost 24pp of recall@1. Relatedness is not
+#    relevance, so the graph arm votes at a third of dense's weight.
+ARM_WEIGHTS: dict[str, float] = {"dense": 1.0, "lexical": 0.8, "graph": 0.2}
+
+# 2. A lexical result must share at least this many distinct query terms with the
+#    claim, when the query has that many to share. Without it, 41% of the top-10
+#    slots were claims matching a single common word.
+MIN_TERM_COVERAGE = 2
+
+# 3. Rerank is a tie-breaker, not a ranking. The old additive bonus averaged
+#    0.384 against a mean fused score of 0.024 — 16x the signal it was meant to
+#    nudge — so it replaced fusion instead of refining it. The bonus is now a
+#    bounded multiplier.
+RERANK_WEIGHT = 0.35
+
+STOPWORDS = frozenset(
+    [
+        "a",
+        "an",
+        "and",
+        "are",
+        "as",
+        "at",
+        "be",
+        "been",
+        "but",
+        "by",
+        "for",
+        "from",
+        "had",
+        "has",
+        "have",
+        "he",
+        "her",
+        "his",
+        "how",
+        "i",
+        "if",
+        "in",
+        "into",
+        "is",
+        "it",
+        "its",
+        "of",
+        "on",
+        "or",
+        "our",
+        "she",
+        "that",
+        "the",
+        "their",
+        "them",
+        "then",
+        "there",
+        "these",
+        "they",
+        "this",
+        "to",
+        "was",
+        "we",
+        "were",
+        "what",
+        "when",
+        "where",
+        "which",
+        "who",
+        "why",
+        "will",
+        "with",
+        "you",
+        "your",
+    ]
+)
+
+_WORD_RE = re.compile(r"[a-z0-9]{3,}")
 
 
 @dataclass(slots=True)
@@ -234,10 +319,23 @@ class Neo4jGraphStore:
     async def lexical_claims(
         self, rabbit_hole_id: str, query: str, limit: int
     ) -> list[dict[str, Any]]:
-        # Lucene syntax characters would otherwise throw off the parser.
-        safe = re.sub(r'[+\-&|!(){}\[\]^"~*?:\\/]', " ", query).strip()
-        if not safe:
+        """
+        Full-text recall with AND semantics.
+
+        Lucene's default operator is OR, so a query like "was the merger blocked"
+        matched every claim containing "the" — that is where the single-term noise
+        came from. Significant terms are now required (``+term``), which the
+        retriever also enforces independently via term coverage.
+        """
+        terms = _query_terms(query)
+        if not terms:
             return []
+
+        if len(terms) >= MIN_TERM_COVERAGE:
+            lucene = " ".join(f"+{_escape_lucene(t)}" for t in terms)
+        else:
+            lucene = _escape_lucene(terms[0])
+
         rows = await self._run_query(
             """
             CALL db.index.fulltext.queryNodes('claim_text_search', $q, {limit: $limit})
@@ -252,7 +350,7 @@ class Neo4jGraphStore:
             ORDER BY score DESC
             LIMIT $limit
             """,
-            {"q": safe, "limit": limit, "rabbit_hole_id": rabbit_hole_id},
+            {"q": lucene, "limit": limit, "rabbit_hole_id": rabbit_hole_id},
         )
         return rows
 
@@ -265,6 +363,10 @@ class Neo4jGraphStore:
         This is the part a pure vector search cannot do: a claim that *contradicts*
         a retrieved claim is semantically close to its negation, so dense search
         often misses it. The graph knows the edge exists, so we follow it.
+
+        CONTRADICTS edges are returned ahead of SUPPORTS: an explicit disagreement
+        is what a research question usually needs to surface, and the evaluation
+        showed SUPPORTS neighbours were pure noise at this weight.
         """
         if not claim_ids:
             return []
@@ -275,10 +377,12 @@ class Neo4jGraphStore:
             MATCH (seed)-[r:CONTRADICTS|SUPPORTS]-(c:Claim)
             WHERE c.rabbit_hole_id = $rabbit_hole_id
             MATCH (s:Source)-[:CONTAINS_CLAIM]->(c)
-            WITH c, s, r, seed
-            ORDER BY coalesce(r.confidence, 0.0) DESC
+            WITH c, s, r,
+                 CASE type(r) WHEN 'CONTRADICTS' THEN 1.0 ELSE 0.5 END
+                 * coalesce(r.confidence, 0.5) AS edge_weight
+            ORDER BY edge_weight DESC
             RETURN DISTINCT c.id AS claim_id, c.text AS text,
-                   coalesce(r.confidence, 0.5) AS graph_score,
+                   edge_weight AS graph_score,
                    c.confidence AS confidence,
                    s.id AS source_id, s.url AS source_url, s.title AS source_title,
                    s.source_type AS source_type, s.credibility_score AS credibility_score,
@@ -295,8 +399,30 @@ class Neo4jGraphStore:
 
 
 # ---------------------------------------------------------------------------
-# Fusion + rerank
+# Query terms, fusion, rerank
 # ---------------------------------------------------------------------------
+
+
+def _query_terms(query: str) -> list[str]:
+    """Significant, de-duplicated query terms — stopwords removed, order kept."""
+    seen: list[str] = []
+    for token in _WORD_RE.findall(query.lower()):
+        if token in STOPWORDS or token in seen:
+            continue
+        seen.append(token)
+    return seen
+
+
+def _escape_lucene(term: str) -> str:
+    return re.sub(r'([+\-&|!(){}\[\]^"~*?:\\/])', r"\\\1", term)
+
+
+def _term_coverage(text: str, terms: list[str]) -> int:
+    """How many distinct query terms appear in this claim."""
+    if not terms:
+        return 0
+    lowered = text.lower()
+    return sum(1 for term in terms if term in lowered)
 
 
 def _to_claim(payload: dict[str, Any]) -> RetrievedClaim | None:
@@ -328,23 +454,31 @@ def _as_str(value: Any) -> str | None:
 
 
 def reciprocal_rank_fusion(
-    ranked_lists: dict[str, list[RetrievedClaim]], k: int = RRF_K
+    ranked_lists: dict[str, list[RetrievedClaim]],
+    k: int = RRF_K,
+    weights: dict[str, float] | None = None,
 ) -> list[RetrievedClaim]:
     """
-    Fuse several ranked lists into one, using RRF.
+    Fuse several ranked lists into one, using weighted RRF.
 
     RRF is used instead of score normalisation because dense cosine scores and
     Lucene relevance scores live on incomparable scales; fusing on rank avoids
     having to invent a mapping between them.
+
+    The weights are not cosmetic. Unweighted fusion gave a graph neighbour the
+    same vote as the dense arm's best hit, and the evaluation measured that as a
+    24-point recall@1 loss — see ``eval/REPORT.md``.
     """
+    weights = weights if weights is not None else ARM_WEIGHTS
     fused: dict[str, RetrievedClaim] = {}
     for arm, items in ranked_lists.items():
+        weight = weights.get(arm, 1.0)
         for rank, claim in enumerate(items):
             entry = fused.get(claim.claim_id)
             if entry is None:
                 entry = claim
                 fused[claim.claim_id] = entry
-            entry.fused_score += 1.0 / (k + rank + 1)
+            entry.fused_score += weight / (k + rank + 1)
             if arm not in entry.found_by:
                 entry.found_by.append(arm)
     return sorted(fused.values(), key=lambda c: c.fused_score, reverse=True)
@@ -352,26 +486,31 @@ def reciprocal_rank_fusion(
 
 def rerank(claims: list[RetrievedClaim], query: str) -> list[RetrievedClaim]:
     """
-    A cheap, deterministic rerank on top of the fused order.
+    A cheap, deterministic refinement on top of the fused order.
 
     No cross-encoder is assumed available, so the signal is: lexical overlap with
-    the query, source credibility, and the extractor's own confidence. Weights are
-    small and additive so the fused order still dominates.
+    the query, source credibility, and the extractor's own confidence.
+
+    The bonus is applied as a **bounded multiplier** rather than an additive
+    term. The original added it directly, and because RRF scores are on the order
+    of 0.02 while the bonus averaged 0.38, the bonus silently *replaced* the
+    fused ranking — measured as a 19-point recall@1 regression. A multiplier can
+    only reorder near-ties, which is what a tie-breaker should do.
     """
-    terms = set(re.findall(r"[a-z0-9]{3,}", query.lower()))
+    terms = _query_terms(query)
     for claim in claims:
         bonus = 0.0
         if terms:
-            text_terms = set(re.findall(r"[a-z0-9]{3,}", claim.text.lower()))
-            if text_terms:
-                bonus += 0.35 * (len(terms & text_terms) / len(terms))
+            covered = _term_coverage(claim.text, terms)
+            if covered:
+                bonus += 0.5 * (covered / len(terms))
         if claim.credibility_score is not None:
-            bonus += 0.20 * max(0.0, min(1.0, claim.credibility_score))
+            bonus += 0.3 * max(0.0, min(1.0, claim.credibility_score))
         if claim.confidence is not None:
-            bonus += 0.15 * max(0.0, min(1.0, claim.confidence))
-        if "graph" in claim.found_by:
-            bonus += 0.10  # explicit relationship to something already relevant
-        claim.fused_score += bonus
+            bonus += 0.2 * max(0.0, min(1.0, claim.confidence))
+
+        # Bonus is in [0, 1]; the multiplier is in [1, 1 + RERANK_WEIGHT].
+        claim.fused_score *= 1.0 + RERANK_WEIGHT * max(0.0, min(1.0, bonus))
     return sorted(claims, key=lambda c: c.fused_score, reverse=True)
 
 
@@ -415,8 +554,10 @@ class ClaimRetriever:
         self._budget = context_budget_tokens
 
     async def retrieve(self, rabbit_hole_id: str, query: str) -> list[RetrievedClaim]:
+        terms = _query_terms(query)
         vector = await self._embedder.embed_query(query)
 
+        # --- arm 1: dense ---------------------------------------------------
         dense_rows = await self._vectors.search(
             vector,
             rabbit_hole_id=rabbit_hole_id,
@@ -430,17 +571,34 @@ class ClaimRetriever:
                 claim.dense_score = score
                 dense.append(claim)
 
+        # --- arm 2: lexical -------------------------------------------------
         lexical_rows = await self._graph.lexical_claims(rabbit_hole_id, query, LEXICAL_LIMIT)
         lexical: list[RetrievedClaim] = []
+        dropped_lexical = 0
         for row in lexical_rows:
             claim = _to_claim(row)
-            if claim is not None:
-                claim.lexical_score = _as_float(row.get("score"))
-                lexical.append(claim)
+            if claim is None:
+                continue
+            # Term-coverage gate: a claim sharing one common word with the query
+            # is not a lexical match, it is noise wearing a score.
+            if len(terms) >= MIN_TERM_COVERAGE and (
+                _term_coverage(claim.text, terms) < MIN_TERM_COVERAGE
+            ):
+                dropped_lexical += 1
+                continue
+            claim.lexical_score = _as_float(row.get("score"))
+            lexical.append(claim)
 
-        # Graph expansion is seeded from the strongest dense hits — following
-        # edges from a weak seed just drags in noise.
-        seeds = [c.claim_id for c in dense[:GRAPH_EXPANSION_SEEDS]]
+        # --- seed selection from the fused dense+lexical ranking ------------
+        # Seeding from dense alone meant the graph expanded around whatever the
+        # vector index happened to like, including its worst hits.
+        preliminary = reciprocal_rank_fusion(
+            {"dense": dense, "lexical": lexical},
+            weights={"dense": 1.0, "lexical": 0.8},
+        )
+        seeds = [c.claim_id for c in preliminary[:GRAPH_EXPANSION_SEEDS]]
+
+        # --- arm 3: graph expansion -----------------------------------------
         graph_rows = await self._graph.expand_claims(
             seeds, rabbit_hole_id, GRAPH_EXPANSION_PER_SEED
         )
@@ -451,6 +609,7 @@ class ClaimRetriever:
                 claim.graph_score = _as_float(row.get("graph_score"))
                 graph.append(claim)
 
+        # --- fuse all three, rerank, budget ---------------------------------
         fused = reciprocal_rank_fusion({"dense": dense, "lexical": lexical, "graph": graph})
         if not fused:
             return []
@@ -463,6 +622,7 @@ class ClaimRetriever:
             rabbit_hole_id=rabbit_hole_id,
             dense=len(dense),
             lexical=len(lexical),
+            lexical_dropped=dropped_lexical,
             graph=len(graph),
             fused=len(fused),
             kept=len(kept),

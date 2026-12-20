@@ -60,6 +60,9 @@ jobs:
       - run: pip install -e packages/shared-types -e packages/llm-client -e packages/llm-prompts
       - name: pytest
         run: python -m pytest tests/ -q
+      - name: retrieval evaluation
+        run: |
+          cd eval && python run_eval.py --strict
 
   import-check:
     name: Import check

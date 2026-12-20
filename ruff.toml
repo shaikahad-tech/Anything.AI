@@ -41,7 +41,7 @@ ignore = [
 
 [lint.per-file-ignores]
 "tests/**" = ["S", "DTZ", "SIM", "C408", "B007", "RUF007", "B905"]
-"eval/**" = ["S", "DTZ"]
+"eval/**" = ["S", "DTZ", "E402", "C416"]  # sys.path setup precedes imports
 "api/app/main.py" = ["S110"]        # health probe swallows by design
 "workers/workers/utils/pubsub.py" = ["S110"]  # best-effort WS fanout, now logged
 "workers/workers/utils/s3.py" = ["S110"]
