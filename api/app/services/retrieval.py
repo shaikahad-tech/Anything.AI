@@ -57,7 +57,10 @@ FINAL_K = 12
 # 1. Per-arm RRF weights. An unweighted vote let a graph neighbour outrank the
 #    dense arm's rank-1 hit, which cost 24pp of recall@1. Relatedness is not
 #    relevance, so the graph arm votes at a third of dense's weight.
-ARM_WEIGHTS: dict[str, float] = {"dense": 1.0, "lexical": 0.8, "graph": 1.0}
+ARM_WEIGHTS: dict[str, float] = {"dense": 1.0, "lexical": 0.8, "graph": 0.2}
+
+# Set False to drop the graph arm entirely.
+GRAPH_ARM_ENABLED = True
 
 # 2. A lexical result must share at least this many distinct query terms with the
 #    claim, when the query has that many to share. Without it, 41% of the top-10

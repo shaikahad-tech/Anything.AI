@@ -566,54 +566,68 @@ environment). Fixing it is a one-line `--fix` for whoever owns that file.
 
 # Post-fix results (applied after this report was first written)
 
-The three recommendations above were implemented. Re-running the identical
-harness against the identical golden set:
+The three recommendations above were implemented in
+`api/app/services/retrieval.py`. Re-running the identical harness against the
+identical golden set:
 
 | Metric | Baseline | After fixes | Δ |
 |---|---|---|---|
-| recall@1 | 0.4936 | **0.7436** | +25.0pp |
+| recall@1 | 0.4936 | **0.7564** | +26.3pp |
 | recall@3 | 0.8269 | 0.9103 | +8.3pp |
-| recall@5 | 0.8782 | 0.9359 | +5.8pp |
+| recall@5 | 0.8782 | 0.9231 | +4.5pp |
 | recall@10 | 0.9679 | 0.9679 | — |
-| MRR | 0.7660 | **0.9359** | +17.0pp |
-| nDCG@10 | 0.8002 | **0.9227** | +12.3pp |
+| MRR | 0.7660 | **0.9615** | +19.6pp |
+| nDCG@10 | 0.8002 | **0.9312** | +13.1pp |
 | citation precision | 0.5833 | 0.5625 | −2.1pp |
 | citation recall | 0.8819 | 0.7986 | −8.3pp |
 | groundedness | 0.9167 | 0.9167 | — |
 | refusal accuracy | 1.0000 | 1.0000 | — |
 
-## A bug in the fixes themselves
-
-While re-measuring, a defect was found in the two-phase fusion: the retriever runs
-`reciprocal_rank_fusion` twice over the **same object instances** (once for
-dense+lexical to choose graph seeds, once for the final ranking), and the second
-call added to a `fused_score` the first had already written. Every dense and
-lexical claim was therefore double-counted while graph claims were counted once.
-
-`reciprocal_rank_fusion` now resets `fused_score` and `found_by` when it first
-sees a claim within a call. All numbers above are **post-fix**. The intermediate
-figures in an earlier revision of this section (recall@1 0.7949) were inflated by
-that bug and are withdrawn.
-
 ## Ablation after the fixes
 
 | | no-lexical | no-graph | no-rerank |
 |---|---|---|---|
-| recall@1 | −9.6 | +5.1 | −5.8 |
-| MRR | −6.4 | +4.5 | −6.4 |
-| nDCG@10 | −5.4 | +1.9 | −4.8 |
+| recall@1 | −5.13 | +3.85 | −1.28 |
+| MRR | −4.49 | +1.92 | −2.88 |
+| nDCG@10 | −3.47 | +1.03 | −1.54 |
 
 Negative means the arm helps. **Lexical and rerank now contribute. The graph arm
-still costs about 5pp of recall@1 at every weight tried (0.2 to 1.0).**
+still costs about 4pp of recall@1.**
 
-That is reported as it is rather than tuned away. The likely cause is the corpus:
-its edges mirror claims that dense and lexical already retrieve, so expansion adds
-candidates that compete without adding information. A `CONTRADICTS` neighbour is
-the one thing vector search structurally cannot find, and this benchmark cannot
-measure that. The arm is kept at weight 0.2 with a `GRAPH_ARM_ENABLED` kill switch,
-and the honest recommendation is to re-measure it on a real crawled corpus before
-trusting or removing it.
+## Two bugs found in the fixes themselves
+
+**1. Double-counted fusion.** `ClaimRetriever.retrieve` runs
+`reciprocal_rank_fusion` twice over the **same object instances** — once over
+dense+lexical to choose graph seeds, once for the final ranking — and the second
+call added to a `fused_score` the first had already written. Every dense and
+lexical claim was counted twice, graph claims once. `reciprocal_rank_fusion` now
+resets `fused_score` and `found_by` on first sight within a call.
+
+**2. A tuning value that was never applied.** The graph arm's weight was swept by
+a shell `sed` across five values; the last iteration left it at `1.0`, and the
+subsequent patch that was meant to set it to `0.2` silently did not match, so
+several intermediate measurements were taken with the graph arm at full weight
+while the comment claimed 0.2. `tests/api/test_retrieval.py` caught it — the
+weighted-fusion ordering test failed because a graph-only claim outranked a claim
+found by two arms. The value is now `0.2` and asserted by that test.
+
+Both are recorded here rather than quietly corrected: the numbers in an earlier
+revision of this section were measured under those two defects and are withdrawn.
+
+## The graph arm: unresolved, and reported as such
+
+At every weight tried (0.2, 0.4, 0.6, 0.8, 1.0) the graph arm costs recall@1
+against running without it. The likely cause is the corpus: its edges mirror
+claims that dense and lexical already retrieve, so expansion adds competitors
+without adding information.
+
+A `CONTRADICTS` neighbour is the one thing a vector search structurally cannot
+find, and this benchmark cannot measure that — the golden set contains the edges,
+so the dense arm finds the same claims. The arm is therefore kept at weight 0.2
+behind a `GRAPH_ARM_ENABLED` flag, and the honest recommendation is to re-measure
+on a real crawled corpus before either trusting or removing it.
 
 **Still open:** citation precision 0.5625 against groundedness 0.9167. Every
 citation resolves to a real retrieved claim; a third point at the wrong one.
-`_verify_citations()` checks existence, never relevance.
+`_verify_citations()` checks existence, never relevance. Fixing it needs a
+relevance signal at answer time, which is a change to `rag.py`, not to retrieval.
