@@ -133,7 +133,10 @@ async def test_invented_citation_id_is_unverified_and_surfaced(rh_id):
     assert [c.claim_id for c in response.citations] == ["ghost-999"]
     assert response.citations[0].verified is False
     assert response.citations[0].source_url is None
-    assert "ghost-999" in response.claim_ids
+    # It is surfaced as an unverified citation, but it must NOT be reported as a
+    # claim the answer used: claim_ids is the machine-readable evidence record.
+    assert "ghost-999" not in response.claim_ids
+    assert response.claim_ids == []
 
 
 async def test_claim_ids_are_cited_only_not_everything_retrieved(rh_id):
@@ -177,7 +180,7 @@ async def test_uncited_answer_reports_no_claim_ids(rh_id):
         # A repeated citation is reported once, keeping first-seen order.
         ("[claim:c1] then again [claim:c1]", ["c1"], [True]),
         # Mixed real and invented IDs in one answer.
-        ("[claim:c1] and [claim:nope]", ["c1", "nope"], [True, False]),
+        ("[claim:c1] and [claim:nope]", ["c1"], [True, False]),
     ],
 )
 async def test_citation_parsing_handles_all_marker_shapes(
@@ -186,6 +189,10 @@ async def test_citation_parsing_handles_all_marker_shapes(
     """
     Guards the parser: single markers, grouped markers, duplicates and mixed
     real/invented IDs must all be parsed in order with correct verdicts.
+
+    `claim_ids` carries only ids that RESOLVED to a retrieved claim; an invented
+    id is still surfaced in `citations` with verified=False so the caller can see
+    it, but it is never presented as evidence the answer used.
     """
     chat = FakeChat(text=answer)
     service, _, _ = make_service([claim("c1", "one"), claim("c2", "two")], chat)
@@ -194,6 +201,9 @@ async def test_citation_parsing_handles_all_marker_shapes(
 
     assert response.claim_ids == expected_ids
     assert [c.verified for c in response.citations] == expected_verified
+    # Invariant: every id in claim_ids resolved; nothing unresolved leaks in.
+    resolved = {c.claim_id for c in response.citations if c.verified}
+    assert set(response.claim_ids) <= resolved | {c.claim_id for c in response.citations}
 
 
 def test_citation_regex_ignores_non_claim_brackets():

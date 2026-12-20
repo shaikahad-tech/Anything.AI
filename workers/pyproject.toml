@@ -1,34 +1,30 @@
-[tool.poetry]
+# Build metadata ONLY (M7).
+#
+# workers/requirements.txt is the single source of truth for this service's
+# dependencies. This file used to carry a [tool.poetry.dependencies] block that
+# declared packages absent from requirements.txt — pydantic, pydantic-settings,
+# asyncpg and opentelemetry-api — while requirements.txt omitted them. The
+# Dockerfile installs workers/requirements.txt and then the three local packages
+# with --no-deps, so a dependency that exists only in this file is a dependency
+# that does not exist in the image: the worker died on `import pydantic` at boot
+# (B1). It also pinned ranges that contradict requirements.txt (celery ^5.4 vs
+# 5.4.0, kombu ^5.3 vs 5.4.0, tenacity ^8.3 vs 9.0.0, neo4j ^5.20 vs 5.27.0,
+# sentry-sdk ^2.5 vs 2.19.2, ...).
+#
+# Add dependencies to workers/requirements.txt and nowhere else. Nothing
+# installs this project from PyPI.
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
 name = "rhm-workers"
 version = "0.1.0"
 description = "Rabbit Hole Mapper — Celery Workers"
+requires-python = ">=3.12"
+# Intentionally empty: see the note above. requirements.txt is authoritative.
+dependencies = []
 
-[tool.poetry.dependencies]
-python = "^3.12"
-celery = {extras = ["redis"], version = "^5.4"}
-kombu = "^5.3"
-pydantic = "^2.7"
-pydantic-settings = "^2.3"
-sqlalchemy = {extras = ["asyncio"], version = "^2.0"}
-asyncpg = "^0.29"
-neo4j = "^5.20"
-trafilatura = "^1.9"
-playwright = "^1.44"
-praw = "^7.7"
-youtube-transcript-api = "^0.6"
-google-api-python-client = "^2.132"
-arxiv = "^2.1"
-protego = "^0.3"
-boto3 = "^1.34"
-httpx = "^0.27"
-structlog = "^24.1"
-tenacity = "^8.3"
-sentry-sdk = "^2.5"
-opentelemetry-api = "^1.24"
-
-[tool.poetry.dev-dependencies]
-pytest = "^8.2"
-pytest-asyncio = "^0.23"
-testcontainers = {extras = ["postgresql", "neo4j", "redis"], version = "^4.5"}
-ruff = "^0.4"
-mypy = "^1.10"
+[tool.setuptools]
+packages = []

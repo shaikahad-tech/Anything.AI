@@ -24,7 +24,7 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
           cache: pip
-      - run: pip install ruff==0.8.4
+      - run: pip install ruff==0.17.8
       - name: ruff check
         run: ruff check api workers packages tests eval
       - name: ruff format
@@ -39,7 +39,7 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
           cache: pip
-      - run: pip install -r api/requirements.txt mypy==1.14.0
+      - run: pip install -r api/requirements.txt mypy==2.5.0
       - name: install local packages
         run: pip install -e packages/shared-types -e packages/llm-client -e packages/llm-prompts
       # Scope is the shared packages and the API. The workers are excluded
@@ -56,10 +56,10 @@ jobs:
         with:
           python-version: ${{ env.PYTHON_VERSION }}
           cache: pip
-      - run: pip install -r api/requirements.txt pytest==8.3.4 pytest-asyncio==0.25.0 tenacity==9.0.0
+      - run: pip install -r api/requirements.txt pytest==8.3.4 pytest-asyncio==0.25.0 pytest-env==1.1.5 tenacity==9.0.0
       - run: pip install -e packages/shared-types -e packages/llm-client -e packages/llm-prompts
       - name: pytest
-        run: python -m pytest tests/ -q
+        run: python -m pytest tests/ eval/tests -q
       - name: retrieval evaluation
         run: |
           cd eval && python run_eval.py --strict

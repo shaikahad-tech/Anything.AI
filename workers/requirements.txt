@@ -2,11 +2,23 @@
 celery[redis]==5.4.0
 kombu==5.4.0
 
+# --- Models ---
+# rhm_shared_types (and therefore every worker task module) imports pydantic at
+# import time. workers/Dockerfile installs the local packages with --no-deps, so
+# anything they need must be listed HERE or the worker dies on boot (B1).
+# Versions are kept identical to api/requirements.txt.
+pydantic==2.10.4
+pydantic-settings==2.7.0
+
 # --- Persistence ---
 sqlalchemy==2.0.36
 psycopg2-binary==2.9.10
 neo4j==5.27.0
 boto3==1.35.90
+# Imported directly by workers/workers/pipeline.py and utils/pubsub.py. It
+# arrives transitively via celery[redis], but a direct import needs a direct
+# pin — otherwise a celery extra change silently drops it (M7).
+redis==5.2.1
 
 # --- HTTP ---
 httpx==0.28.1

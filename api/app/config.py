@@ -57,6 +57,19 @@ class Settings(BaseSettings):
     CLERK_AUDIENCE: str = ""
     CLERK_JWKS_URL: str = ""
     JWKS_CACHE_TTL_SECONDS: int = 3600
+    # Minimum spacing between JWKS refreshes. An unknown ``kid`` may force one
+    # refresh; this bound is what stops unauthenticated traffic turning that into
+    # a fetch amplifier (audit S3).
+    JWKS_MIN_REFRESH_SECONDS: int = Field(default=30, ge=1)
+    # Negative cache for kids the provider does not serve: at most one refresh
+    # per kid per TTL window, and never more than JWKS_REJECTED_KID_MAX entries.
+    JWKS_REJECTED_KID_TTL_SECONDS: int = Field(default=300, ge=1)
+    JWKS_REJECTED_KID_MAX: int = Field(default=256, ge=1)
+    # Reject tokens that carry no ``azp`` (Clerk's authorized-party binding).
+    # Audit S1: this used to be a silent accept. Set False only for a deployment
+    # whose tokens legitimately have no azp; the production guard below refuses
+    # to start with it off.
+    REQUIRE_TOKEN_AZP: bool = True
 
     # Observability
     LANGFUSE_SECRET_KEY: str = ""
@@ -101,6 +114,14 @@ class Settings(BaseSettings):
             problems.append("CLERK_ISSUER is required in production (JWT issuer check)")
         if "*" in self.CORS_ORIGINS:
             problems.append("CORS_ORIGINS must not be a wildcard in production")
+        if not [o for o in self.CORS_ORIGINS if o and o.strip()]:
+            # An empty allowlist cannot bind a token to an authorized party, and
+            # ``_verify_authorized_party`` fails closed on it (audit S1).
+            problems.append("CORS_ORIGINS must list at least one origin in production")
+        if not self.REQUIRE_TOKEN_AZP:
+            # Turning the azp requirement off leaves issuer verification as the
+            # only party binding; that is not acceptable for production (S1).
+            problems.append("REQUIRE_TOKEN_AZP must be True in production")
         if self.NEO4J_PASSWORD == "rabbitholepass":
             problems.append("NEO4J_PASSWORD is still the development default")
         if self.S3_SECRET_KEY == "minioadmin":

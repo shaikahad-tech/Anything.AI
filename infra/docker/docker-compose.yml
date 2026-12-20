@@ -57,13 +57,20 @@ services:
   redis:
     image: redis:7-alpine
     restart: unless-stopped
-    command: redis-server --maxmemory 256mb --maxmemory-policy allkeys-lru --appendonly yes
+    # AUTH (audit S6). This broker carries the tenant WebSocket channels and the
+    # Celery queue, so an unauthenticated port 6379 is a full tenant-data read.
+    # ${REDIS_PASSWORD:?...} makes compose abort when the secret is unset, rather
+    # than starting an open broker — a missing secret must never fail open.
+    command: redis-server --maxmemory 256mb --maxmemory-policy allkeys-lru --appendonly yes --requirepass "${REDIS_PASSWORD:?REDIS_PASSWORD must be set (see .env.example)}"
+    environment:
+      # Needed by the healthcheck below: an AUTH-protected server rejects PING.
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?REDIS_PASSWORD must be set (see .env.example)}
     ports:
       - "127.0.0.1:6379:6379"
     volumes:
       - redis_data:/data
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" --no-auth-warning ping | grep -q PONG"]
       interval: 5s
       timeout: 5s
       retries: 20
@@ -71,6 +78,10 @@ services:
   qdrant:
     image: qdrant/qdrant:v1.12.4
     restart: unless-stopped
+    # API key (audit S6): the collection holds every tenant's claim embeddings,
+    # and the payload index is queryable without auth otherwise.
+    environment:
+      QDRANT__SERVICE__API_KEY: ${QDRANT_API_KEY:?QDRANT_API_KEY must be set (see .env.example)}
     ports:
       - "127.0.0.1:6333:6333"
       - "127.0.0.1:6334:6334"
@@ -122,15 +133,19 @@ services:
       dockerfile: api/Dockerfile
     restart: unless-stopped
     env_file:
-      - ../../.env
+      # required: false (Compose >= 2.24) keeps `docker compose up -d` working
+      # on a fresh clone where .env does not exist yet. `make up` bootstraps it.
+      - path: ../../.env
+        required: false
     environment:
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-rhm}:${POSTGRES_PASSWORD:-rhm}@postgres:5432/${POSTGRES_DB:-rabbithole}
       SYNC_DATABASE_URL: postgresql://${POSTGRES_USER:-rhm}:${POSTGRES_PASSWORD:-rhm}@postgres:5432/${POSTGRES_DB:-rabbithole}
       NEO4J_URI: bolt://neo4j:7687
-      REDIS_URL: redis://redis:6379/0
-      CELERY_BROKER_URL: redis://redis:6379/1
-      CELERY_RESULT_BACKEND: redis://redis:6379/2
+      REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set}@redis:6379/0
+      CELERY_BROKER_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set}@redis:6379/1
+      CELERY_RESULT_BACKEND: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set}@redis:6379/2
       QDRANT_URL: http://qdrant:6333
+      QDRANT_API_KEY: ${QDRANT_API_KEY:?QDRANT_API_KEY must be set}
       S3_ENDPOINT: http://minio:9000
     ports:
       - "8000:8000"
@@ -143,9 +158,11 @@ services:
         condition: service_healthy
       qdrant:
         condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
     command: >
       sh -c "alembic upgrade head &&
-             uvicorn app.main:app --host 0.0.0.0 --port 8000"
+             exec uvicorn app.main:app --host 0.0.0.0 --port 8000"
 
   worker-crawler:
     build:
@@ -153,14 +170,18 @@ services:
       dockerfile: workers/Dockerfile
     restart: unless-stopped
     env_file:
-      - ../../.env
+      # required: false (Compose >= 2.24) keeps `docker compose up -d` working
+      # on a fresh clone where .env does not exist yet. `make up` bootstraps it.
+      - path: ../../.env
+        required: false
     environment:
       SYNC_DATABASE_URL: postgresql://${POSTGRES_USER:-rhm}:${POSTGRES_PASSWORD:-rhm}@postgres:5432/${POSTGRES_DB:-rabbithole}
       NEO4J_URI: bolt://neo4j:7687
-      REDIS_URL: redis://redis:6379/0
-      CELERY_BROKER_URL: redis://redis:6379/1
-      CELERY_RESULT_BACKEND: redis://redis:6379/2
+      REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set}@redis:6379/0
+      CELERY_BROKER_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set}@redis:6379/1
+      CELERY_RESULT_BACKEND: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set}@redis:6379/2
       QDRANT_URL: http://qdrant:6333
+      QDRANT_API_KEY: ${QDRANT_API_KEY:?QDRANT_API_KEY must be set}
       S3_ENDPOINT: http://minio:9000
     command: celery -A workers.celery_app worker -Q crawl -c 4 --loglevel=info
     depends_on:
@@ -170,6 +191,8 @@ services:
         condition: service_healthy
       neo4j:
         condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
 
   worker-extraction:
     build:
@@ -177,14 +200,18 @@ services:
       dockerfile: workers/Dockerfile
     restart: unless-stopped
     env_file:
-      - ../../.env
+      # required: false (Compose >= 2.24) keeps `docker compose up -d` working
+      # on a fresh clone where .env does not exist yet. `make up` bootstraps it.
+      - path: ../../.env
+        required: false
     environment:
       SYNC_DATABASE_URL: postgresql://${POSTGRES_USER:-rhm}:${POSTGRES_PASSWORD:-rhm}@postgres:5432/${POSTGRES_DB:-rabbithole}
       NEO4J_URI: bolt://neo4j:7687
-      REDIS_URL: redis://redis:6379/0
-      CELERY_BROKER_URL: redis://redis:6379/1
-      CELERY_RESULT_BACKEND: redis://redis:6379/2
+      REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set}@redis:6379/0
+      CELERY_BROKER_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set}@redis:6379/1
+      CELERY_RESULT_BACKEND: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set}@redis:6379/2
       QDRANT_URL: http://qdrant:6333
+      QDRANT_API_KEY: ${QDRANT_API_KEY:?QDRANT_API_KEY must be set}
       S3_ENDPOINT: http://minio:9000
     command: celery -A workers.celery_app worker -Q extraction -c 2 --loglevel=info
     depends_on:
@@ -194,6 +221,10 @@ services:
         condition: service_healthy
       qdrant:
         condition: service_healthy
+      postgres:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
 
   worker-contradiction:
     build:
@@ -201,14 +232,18 @@ services:
       dockerfile: workers/Dockerfile
     restart: unless-stopped
     env_file:
-      - ../../.env
+      # required: false (Compose >= 2.24) keeps `docker compose up -d` working
+      # on a fresh clone where .env does not exist yet. `make up` bootstraps it.
+      - path: ../../.env
+        required: false
     environment:
       SYNC_DATABASE_URL: postgresql://${POSTGRES_USER:-rhm}:${POSTGRES_PASSWORD:-rhm}@postgres:5432/${POSTGRES_DB:-rabbithole}
       NEO4J_URI: bolt://neo4j:7687
-      REDIS_URL: redis://redis:6379/0
-      CELERY_BROKER_URL: redis://redis:6379/1
-      CELERY_RESULT_BACKEND: redis://redis:6379/2
+      REDIS_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set}@redis:6379/0
+      CELERY_BROKER_URL: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set}@redis:6379/1
+      CELERY_RESULT_BACKEND: redis://:${REDIS_PASSWORD:?REDIS_PASSWORD must be set}@redis:6379/2
       QDRANT_URL: http://qdrant:6333
+      QDRANT_API_KEY: ${QDRANT_API_KEY:?QDRANT_API_KEY must be set}
     command: celery -A workers.celery_app worker -Q contradiction -c 2 --loglevel=info
     depends_on:
       redis:
@@ -217,6 +252,10 @@ services:
         condition: service_healthy
       qdrant:
         condition: service_healthy
+      postgres:
+        condition: service_healthy
+      minio-init:
+        condition: service_completed_successfully
 
   web:
     build:

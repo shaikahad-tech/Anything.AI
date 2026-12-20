@@ -3,6 +3,19 @@
 //
 // Every statement here is idempotent (IF NOT EXISTS), so the script is safe to
 // re-run after an upgrade.
+//
+// ─── Tenant scoping (audit C1) ────────────────────────────────────────────────
+// Every node belongs to exactly one rabbit hole and carries `rabbit_hole_id`.
+// Uniqueness stays on `id` alone — but that is only safe because entity ids are
+// themselves tenant-scoped by the producer:
+//
+//     uuid5(NAMESPACE_URL, f"rhm:{rabbit_hole_id}:{label}:{name.lower()}")
+//
+// The write path (api/app/services/graph.py) merges on `(id, rabbit_hole_id)` and
+// rejects an entity write whose id does not match that format, so a producer
+// still minting the old global `uuid5(rhm:{label}:{name})` fails loudly instead
+// of sharing one node between tenants. The composite indexes below are what let
+// Neo4j serve that tenant-scoped MERGE from an index rather than a scan.
 
 // ─── Uniqueness constraints ───────────────────────────────────────────────────
 // These are what make MERGE-by-id safe and let the extraction task be retried
@@ -49,6 +62,31 @@ FOR (n:Organization) ON (n.rabbit_hole_id);
 
 CREATE INDEX event_rabbit_hole IF NOT EXISTS
 FOR (n:Event) ON (n.rabbit_hole_id);
+
+// ─── Tenant-scoped lookup indexes (composite) ────────────────────────────────
+// These support `MERGE (n:Label {id: $id, rabbit_hole_id: $rh})` — the tenant-
+// scoped write path — and any read that resolves a node by id within one hole.
+// Uniqueness is still enforced on `id` by the constraints above; these are
+// lookup indexes only, so a colliding id from another tenant is a loud
+// constraint violation rather than a silent cross-tenant merge.
+
+CREATE INDEX claim_rabbit_hole_id IF NOT EXISTS
+FOR (n:Claim) ON (n.rabbit_hole_id, n.id);
+
+CREATE INDEX source_rabbit_hole_id IF NOT EXISTS
+FOR (n:Source) ON (n.rabbit_hole_id, n.id);
+
+CREATE INDEX topic_rabbit_hole_id IF NOT EXISTS
+FOR (n:Topic) ON (n.rabbit_hole_id, n.id);
+
+CREATE INDEX person_rabbit_hole_id IF NOT EXISTS
+FOR (n:Person) ON (n.rabbit_hole_id, n.id);
+
+CREATE INDEX org_rabbit_hole_id IF NOT EXISTS
+FOR (n:Organization) ON (n.rabbit_hole_id, n.id);
+
+CREATE INDEX event_rabbit_hole_id IF NOT EXISTS
+FOR (n:Event) ON (n.rabbit_hole_id, n.id);
 
 // ─── Lookup indexes ──────────────────────────────────────────────────────────
 

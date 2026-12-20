@@ -26,6 +26,11 @@
 # Credentials come from the same environment variables as the application; a
 # repo-root .env is loaded if present. Nothing is hardcoded.
 #
+# Secret handling (audit S10): no credential is ever passed in argv (MinIO via
+# MC_HOST_<alias> in the environment, the Qdrant API key via a 0600 curl config
+# file), and every command this script echoes goes through `redact` first so a
+# secret cannot reach stdout, a log, or a --dry-run transcript.
+#
 # Exit codes: 0 success, 1 usage error, 2 a restore step failed, 3 aborted.
 
 set -euo pipefail
@@ -45,8 +50,53 @@ warn() { printf '%s[warn   ]%s %s\n' "$C_WARN" "$C_OFF" "$*" >&2; }
 die()  { printf '%s[fail   ]%s %s\n' "$C_ERR" "$C_OFF" "$*" >&2; exit "${2:-2}"; }
 
 usage() {
-  sed -n '2,32p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '2,36p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
   exit "${1:-0}"
+}
+
+# ── Secret handling (audit S10) ──────────────────────────────────────────────
+
+# Values of these variables are credentials and must never be printed.
+SECRET_VARS=(
+  S3_SECRET_KEY S3_ACCESS_KEY QDRANT_API_KEY POSTGRES_PASSWORD NEO4J_PASSWORD
+  REDIS_PASSWORD SECRET_KEY CLERK_SECRET_KEY LANGFUSE_SECRET_KEY
+  GRAFANA_ADMIN_PASSWORD
+)
+
+# redact <text> — mask known secret values, then any credential-looking token
+# that slipped past the value pass.
+redact() {
+  local text="$1" name value
+  for name in "${SECRET_VARS[@]}"; do
+    value="${!name:-}"
+    [ "${#value}" -ge 6 ] || continue
+    text="${text//"$value"/***REDACTED***}"
+  done
+  printf '%s' "$text" | sed -E 's/(api-key:|password=|--requirepass[= ])[^[:space:]"'"'"']+/\1***REDACTED***/g'
+}
+
+# qdrant_curl <curl args...> — Qdrant API key via a 0600 config file, never argv.
+qdrant_curl() {
+  local cfg rc=0
+  cfg="$(mktemp "${TMPDIR:-/tmp}/rhm-curl.XXXXXX")"
+  chmod 600 "$cfg"
+  if [ -n "${QDRANT_API_KEY:-}" ]; then
+    printf 'header = "api-key: %s"\n' "$QDRANT_API_KEY" > "$cfg"
+  fi
+  curl --config "$cfg" "$@" || rc=$?
+  rm -f "$cfg"
+  return "$rc"
+}
+
+# MC_HOST_<alias> carries the MinIO endpoint and credentials in the environment.
+set_mc_alias() {
+  local endpoint="$S3_ENDPOINT" scheme="http"
+  case "$endpoint" in
+    https://*) scheme="https"; endpoint="${endpoint#https://}" ;;
+    http://*)  endpoint="${endpoint#http://}" ;;
+  esac
+  endpoint="${endpoint%/}"
+  export MC_HOST_rhmbackup="${scheme}://${S3_ACCESS_KEY}:${S3_SECRET_KEY}@${endpoint}"
 }
 
 DRY_RUN=0
@@ -137,8 +187,8 @@ require_docker() {
 
 run() {
   local desc="$1"; shift
-  log "${desc}"
-  printf '         $ %s\n' "$*"
+  log "$(redact "${desc}")"
+  printf '         $ %s\n' "$(redact "$*")"
   [ "$DRY_RUN" -eq 1 ] && return 0
   "$@"
 }
@@ -163,6 +213,7 @@ case "$FROM" in
     else
       [ -f "$FROM" ] || die "backup archive not found: ${FROM}" 1
       TMP_EXTRACT="$(mktemp -d)"
+      chmod 700 "$TMP_EXTRACT"
       tar -xzf "$FROM" -C "$TMP_EXTRACT"
       # The archive contains a single rhm-<stamp>/ directory.
       SRC="$(find "$TMP_EXTRACT" -maxdepth 1 -mindepth 1 -type d | head -n 1)"
@@ -278,8 +329,7 @@ neo4j_restore_step() {
 }
 
 qdrant_restore_step() {
-  local api_key_header=() snapshot
-  [ -n "${QDRANT_API_KEY:-}" ] && api_key_header=(-H "api-key: ${QDRANT_API_KEY}")
+  local snapshot
 
   if [ "$DRY_RUN" -eq 0 ]; then
     snapshot="$(find "$QDRANT_DIR" -maxdepth 1 -type f -name '*.snapshot' | head -n 1 || true)"
@@ -289,12 +339,12 @@ qdrant_restore_step() {
   fi
 
   log "qdrant: upload snapshot into collection '${QDRANT_COLLECTION}'"
-  printf '         $ curl -X PUT %s/collections/%s/snapshots/upload?priority=snapshot -F snapshot=@%s\n' \
+  printf '         $ curl -X PUT %s/collections/%s/snapshots/upload?priority=snapshot -F snapshot=@%s   (api key via 0600 config file)\n' \
     "$QDRANT_URL" "$QDRANT_COLLECTION" "$snapshot"
   [ "$DRY_RUN" -eq 1 ] && return 0
 
   have curl || die "curl is required for the qdrant restore step"
-  curl -fsS -X PUT ${api_key_header[@]+"${api_key_header[@]}"} \
+  qdrant_curl -fsS -X PUT \
     "${QDRANT_URL}/collections/${QDRANT_COLLECTION}/snapshots/upload?priority=snapshot" \
     -F "snapshot=@${snapshot}" \
     || die "qdrant rejected the snapshot upload (check QDRANT_COLLECTION and the snapshot version)"
@@ -316,8 +366,9 @@ minio_restore_step() {
     return 0
   fi
 
-  run "minio: alias 'rhmbackup' -> ${S3_ENDPOINT}" \
-    mc alias set rhmbackup "$S3_ENDPOINT" "$S3_ACCESS_KEY" "$S3_SECRET_KEY"
+  # Credentials travel in MC_HOST_rhmbackup, so the echoed command is safe.
+  set_mc_alias
+  log "minio: alias 'rhmbackup' -> ${S3_ENDPOINT} (credentials via MC_HOST_rhmbackup)"
   run "minio: mirror ${MINIO_DIR} -> rhmbackup/${S3_BUCKET}" \
     mc mirror --overwrite "$MINIO_DIR" "rhmbackup/${S3_BUCKET}"
 }

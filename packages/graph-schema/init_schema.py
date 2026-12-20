@@ -10,6 +10,13 @@ Fixed from the original: statements preceded by a comment line were being
 silently skipped, because the parser split on ';' and then discarded any chunk
 whose first line was a '//' comment. That meant most of the schema was never
 applied on a fresh database, and the script still printed "complete".
+
+Also added: ``validate_statements`` refuses to run a schema file that contains an
+unguarded statement (a CREATE without IF NOT EXISTS would fail on the second
+run) or a statement that is not a CREATE at all, so a bad edit is caught before
+it half-applies. The tenant-scoped composite indexes on (rabbit_hole_id, id) that
+the write path relies on live in constraints.cypher; see the GRAPH_ID_SCHEME note
+in api/app/services/graph.py for the entity id format they serve.
 """
 
 from __future__ import annotations
@@ -29,20 +36,47 @@ def parse_statements(cypher: str) -> list[str]:
     """
     Split a .cypher file into executable statements.
 
-    Comment lines are stripped per chunk rather than dropping the whole chunk,
-    so a statement that follows a comment still runs.
+    Comments are stripped *per line, before* the split on ';'. The original
+    dropped whole chunks whose first line was a comment (so most of the schema
+    never ran), and stripping after the split was still wrong: a semicolon
+    inside a comment cut a chunk in half and left comment prose glued to the
+    front of the next statement. No statement in this file contains "//" inside
+    a string literal, so a plain trailing-comment strip is safe here.
     """
+    uncommented: list[str] = []
+    for line in cypher.splitlines():
+        code = line.split("//", 1)[0]
+        if code.strip():
+            uncommented.append(code)
+
     statements: list[str] = []
-    for chunk in cypher.split(";"):
-        lines = [
-            line
-            for line in chunk.splitlines()
-            if line.strip() and not line.strip().startswith("//")
-        ]
-        statement = "\n".join(lines).strip()
+    for chunk in "\n".join(uncommented).split(";"):
+        statement = chunk.strip()
         if statement:
             statements.append(statement)
     return statements
+
+
+#: Every statement in constraints.cypher must be an idempotent CREATE. Anything
+#: else either fails on a re-run or is a mistake in the file.
+_ALLOWED_PREFIXES = ("CREATE CONSTRAINT", "CREATE INDEX", "CREATE FULLTEXT INDEX")
+
+
+def validate_statements(statements: list[str]) -> list[str]:
+    """
+    Return a list of problems with a parsed schema file (empty when it is sane).
+
+    Guards two real failure modes: a statement that is not idempotent (so a
+    re-run aborts half-way) and a chunk that is not a schema statement at all.
+    """
+    problems: list[str] = []
+    for statement in statements:
+        flat = " ".join(statement.split())
+        if not flat.upper().startswith(_ALLOWED_PREFIXES):
+            problems.append(f"not a CREATE statement: {flat[:70]}")
+        elif "IF NOT EXISTS" not in flat.upper():
+            problems.append(f"not idempotent (no IF NOT EXISTS): {flat[:70]}")
+    return problems
 
 
 def main() -> int:
@@ -54,6 +88,12 @@ def main() -> int:
     statements = parse_statements(cypher_file.read_text())
     if not statements:
         print("error: no statements parsed from constraints.cypher", file=sys.stderr)
+        return 1
+
+    problems = validate_statements(statements)
+    if problems:
+        for problem in problems:
+            print(f"error: {problem}", file=sys.stderr)
         return 1
 
     print(f"Applying {len(statements)} statements to {NEO4J_URI} ...")

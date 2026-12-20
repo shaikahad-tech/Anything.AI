@@ -20,7 +20,13 @@ select = [
     "S",     # bandit security rules
     "DTZ",   # timezone-aware datetimes
     "RUF",   # ruff-specific
-    "ISC",   # implicit string concat
+    # Implicit string concatenation (M19). ISC001 is deliberately NOT selected:
+    # it is the one ISC rule that conflicts with the formatter — `ruff format`
+    # collapses long lines into single-line implicit concatenation, so the two
+    # tools would fight and ruff prints a "rules may cause conflicts when used
+    # with the formatter" warning on every run. ISC003 (explicit concatenation)
+    # has no such conflict and is kept.
+    "ISC003",
     "PIE",
 ]
 ignore = [

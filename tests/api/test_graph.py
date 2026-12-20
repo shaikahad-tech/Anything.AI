@@ -293,8 +293,12 @@ def test_source_mapper_returns_none_on_bad_uuid(bad_id):
 
 def test_source_mapper_builds_a_valid_source():
     """
-    Guards the happy path, including defaults for a missing type and the
-    timezone-aware retrieval timestamp.
+    Guards the happy path, including the default for a missing type.
+
+    `retrieved_at` must be None when the graph stores no timestamp. The previous
+    version of this test asserted a timestamp was always present, which encoded
+    the defect where the API invented `datetime.now()` at serialisation time so
+    the same source reported a different retrieval time on every request.
     """
     sid = uuid.uuid4()
     source = _raw_to_source_response(str(sid), "https://example.com/a", "Title", None, 0.7)
@@ -304,8 +308,9 @@ def test_source_mapper_builds_a_valid_source():
     assert source.url == "https://example.com/a"
     assert source.source_type == "article"
     assert source.credibility_score == 0.7
-    assert source.retrieved_at is not None
-    assert source.retrieved_at.tzinfo is not None, "timestamps must be timezone-aware"
+    # No stored timestamp -> no timestamp invented. A fabricated value made the
+    # same source report a different retrieval time on every request.
+    assert source.retrieved_at is None
 
 
 async def test_contradictions_skips_pairs_with_a_bad_source(monkeypatch):

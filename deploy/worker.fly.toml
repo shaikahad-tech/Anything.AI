@@ -55,9 +55,11 @@ kill_timeout = "120s"
   S3_BUCKET = "rabbithole-blobs"
   S3_REGION = "us-east-1"
   REDDIT_USER_AGENT = "RabbitHoleMapper/1.0"
-  # Celery worker liveness: emit a heartbeat so a wedged worker is visible in
-  # the logs rather than silently holding a task.
-  C_FORCE_ROOT = "false"
+  # Celery runs as the non-root `appuser` (see workers/Dockerfile), so the
+  # root escape hatch must stay off. NOTE: Celery tests this for truthiness, and
+  # the string "false" is truthy — so it is left UNSET rather than set to a
+  # string. Setting it at all would *enable* running as root.
+  # C_FORCE_ROOT is deliberately not set.
 
 [[vm]]
   # Crawling is CPU-bound (trafilatura parsing, Chromium for the JS fallback),

@@ -24,6 +24,15 @@
 # variables the application uses (api/app/config.py, .env.example). A .env at the
 # repo root is loaded automatically if present.
 #
+# Secret handling (audit S10). Two rules, both enforced below:
+#   1. Nothing secret is passed in argv, where `ps`/`/proc` can read it. MinIO
+#      credentials go through MC_HOST_<alias> in the environment; the Qdrant API
+#      key goes through a 0600 curl config file.
+#   2. Every command this script echoes is passed through `redact` first, so a
+#      credential can never reach stdout, a CI log, or a --dry-run transcript.
+# The backup directory is created 0700 and everything inside it 0600: it holds
+# every tenant's data.
+#
 # Exit codes: 0 success, 1 usage error, 2 a backup step failed.
 
 set -euo pipefail
@@ -57,8 +66,60 @@ warn() { printf '%s[warn  ]%s %s\n' "$C_WARN" "$C_OFF" "$*" >&2; }
 die()  { printf '%s[fail  ]%s %s\n' "$C_ERR" "$C_OFF" "$*" >&2; exit "${2:-2}"; }
 
 usage() {
-  sed -n '2,30p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '2,40p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
   exit "${1:-0}"
+}
+
+# ── Secret handling (audit S10) ──────────────────────────────────────────────
+
+# Environment variables whose *values* are credentials. Used by `redact` to mask
+# them by value, which is more reliable than matching argument positions: a
+# secret cannot slip through in an unexpected place.
+SECRET_VARS=(
+  S3_SECRET_KEY S3_ACCESS_KEY QDRANT_API_KEY POSTGRES_PASSWORD NEO4J_PASSWORD
+  REDIS_PASSWORD SECRET_KEY CLERK_SECRET_KEY LANGFUSE_SECRET_KEY
+  GRAFANA_ADMIN_PASSWORD
+)
+
+# redact <text> — mask every known secret value, then any credential-looking
+# token that slipped past the value pass (e.g. a secret this shell never saw).
+redact() {
+  local text="$1" name value
+  for name in "${SECRET_VARS[@]}"; do
+    value="${!name:-}"
+    # Empty or very short values are not secrets, and masking them would
+    # redact unrelated text.
+    [ "${#value}" -ge 6 ] || continue
+    text="${text//"$value"/***REDACTED***}"
+  done
+  printf '%s' "$text" | sed -E 's/(api-key:|password=|--requirepass[= ])[^[:space:]"'"'"']+/\1***REDACTED***/g'
+}
+
+# qdrant_curl <curl args...> — call curl with the Qdrant API key supplied through
+# a 0600 config file instead of a -H argument, so the key never appears in argv.
+qdrant_curl() {
+  local cfg
+  cfg="$(mktemp "${TMPDIR:-/tmp}/rhm-curl.XXXXXX")"
+  chmod 600 "$cfg"
+  if [ -n "${QDRANT_API_KEY:-}" ]; then
+    printf 'header = "api-key: %s"\n' "$QDRANT_API_KEY" > "$cfg"
+  fi
+  local rc=0
+  curl --config "$cfg" "$@" || rc=$?
+  rm -f "$cfg"
+  return "$rc"
+}
+
+# MC_HOST_<alias> carries the MinIO endpoint and credentials in the environment,
+# so `mc` never sees them as arguments.
+set_mc_alias() {
+  local endpoint="$S3_ENDPOINT" scheme="http"
+  case "$endpoint" in
+    https://*) scheme="https"; endpoint="${endpoint#https://}" ;;
+    http://*)  endpoint="${endpoint#http://}" ;;
+  esac
+  endpoint="${endpoint%/}"
+  export MC_HOST_rhmbackup="${scheme}://${S3_ACCESS_KEY}:${S3_SECRET_KEY}@${endpoint}"
 }
 
 # ── Argument parsing ─────────────────────────────────────────────────────────
@@ -138,8 +199,8 @@ compose() {
 # Prints the command (always), executes it unless --dry-run.
 run() {
   local desc="$1"; shift
-  log "${desc}"
-  printf '         $ %s\n' "$*"
+  log "$(redact "${desc}")"
+  printf '         $ %s\n' "$(redact "$*")"
   if [ "$DRY_RUN" -eq 1 ]; then
     return 0
   fi
@@ -150,8 +211,8 @@ run() {
 # Same as run(), but redirects the command's stdout into a file.
 run_into() {
   local target="$1" desc="$2"; shift 2
-  log "${desc}"
-  printf '         $ %s > %s\n' "$*" "$target"
+  log "$(redact "${desc}")"
+  printf '         $ %s > %s\n' "$(redact "$*")" "$target"
   if [ "$DRY_RUN" -eq 1 ]; then
     return 0
   fi
@@ -239,13 +300,10 @@ neo4j_backup() {
 
 qdrant_backup() {
   local target_dir="$1"
-  local api_key_header=()
-  if [ -n "${QDRANT_API_KEY:-}" ]; then
-    api_key_header=(-H "api-key: ${QDRANT_API_KEY}")
-  fi
 
   log "qdrant: create snapshot of collection '${QDRANT_COLLECTION}'"
-  printf '         $ curl -X POST %s/collections/%s/snapshots\n' "$QDRANT_URL" "$QDRANT_COLLECTION"
+  printf '         $ curl -X POST %s/collections/%s/snapshots   (api key via 0600 config file)\n' \
+    "$QDRANT_URL" "$QDRANT_COLLECTION"
   if [ "$DRY_RUN" -eq 1 ]; then
     printf '         $ curl -o %s/<snapshot-name> %s/collections/%s/snapshots/<snapshot-name>\n' \
       "$target_dir" "$QDRANT_URL" "$QDRANT_COLLECTION"
@@ -255,14 +313,14 @@ qdrant_backup() {
   have curl || die "curl is required for the qdrant snapshot step"
 
   local response name
-  response="$(curl -fsS -X POST ${api_key_header[@]+"${api_key_header[@]}"} \
+  response="$(qdrant_curl -fsS -X POST \
     "${QDRANT_URL}/collections/${QDRANT_COLLECTION}/snapshots")" \
     || die "qdrant refused the snapshot request (is Qdrant up at ${QDRANT_URL}?)"
 
   name="$(printf '%s' "$response" | sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
   [ -n "$name" ] || die "could not parse the snapshot name from: ${response}"
 
-  curl -fsS ${api_key_header[@]+"${api_key_header[@]}"} \
+  qdrant_curl -fsS \
     -o "${target_dir}/${name}" \
     "${QDRANT_URL}/collections/${QDRANT_COLLECTION}/snapshots/${name}" \
     || die "failed to download snapshot ${name}"
@@ -286,10 +344,22 @@ minio_backup() {
     return 0
   fi
 
-  run "minio: alias 'rhmbackup' -> ${S3_ENDPOINT}" \
-    mc alias set rhmbackup "$S3_ENDPOINT" "$S3_ACCESS_KEY" "$S3_SECRET_KEY"
+  # Credentials travel in MC_HOST_rhmbackup, so this line carries no secret even
+  # though it is echoed.
+  set_mc_alias
+  log "minio: alias 'rhmbackup' -> ${S3_ENDPOINT} (credentials via MC_HOST_rhmbackup)"
   run "minio: mirror bucket '${S3_BUCKET}' -> ${target_dir}/${S3_BUCKET}" \
     mc mirror --overwrite "rhmbackup/${S3_BUCKET}" "${target_dir}/${S3_BUCKET}"
+}
+
+# restrict_permissions <dir> — the backup holds every tenant's data.
+# 0600 on the directory itself would clear the search bit and make the backup
+# unreadable, so directories get 0700 and every file inside gets 0600.
+restrict_permissions() {
+  local dir="$1"
+  chmod 700 "$dir"
+  find "$dir" -type d -exec chmod 700 {} + 2>/dev/null || true
+  find "$dir" -type f -exec chmod 600 {} + 2>/dev/null || true
 }
 
 write_manifest() {
@@ -310,6 +380,8 @@ write_manifest() {
   ( cd "$dir" && find . -type f ! -name MANIFEST.txt ! -name SHA256SUMS -print0 \
       | xargs -0 -r ls -l 2>/dev/null | awk '{print $5"  "$9}' >> MANIFEST.txt ) || true
   ( cd "$dir" && find . -type f ! -name SHA256SUMS -print0 | xargs -0 -r sha256sum > SHA256SUMS ) || true
+
+  restrict_permissions "$dir"
 }
 
 prune_old() {
@@ -334,6 +406,9 @@ if [ "$DRY_RUN" -eq 1 ]; then
   warn "dry run: no directory is created, no command is executed"
 else
   mkdir -p "${DEST}/postgres" "${DEST}/neo4j" "${DEST}/qdrant" "${DEST}/minio"
+  # 0700, not 0600: a directory needs its execute bit to be traversable. The
+  # files inside are 0600 (see restrict_permissions).
+  chmod 700 "$DEST"
 fi
 
 pg_backup "${DEST}/postgres/${POSTGRES_DB}.dump"
