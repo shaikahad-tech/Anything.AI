@@ -1,332 +1,78 @@
-# Rabbit Hole Mapper — Prometheus alert rules.
+# Prometheus alert rules backed by a metric this deployment actually produces.
 #
-# Loaded via `rule_files: [/etc/prometheus/alerts.yml]` in prometheus.yml.
+# Audit C5 found most rules could never fire: they referenced metrics with no
+# producer, or scrape jobs that are commented out. A rule that cannot fire is
+# worse than no rule, because it reads as coverage.
 #
-# Conventions
-#   severity: critical  → someone is woken up; user-visible breakage right now.
-#   severity: warning   → look at it during working hours; degrading or costly.
-#   runbook_url         → relative path to the section of deploy/RUNBOOK.md that
-#                         explains the alert and its first three diagnostic
-#                         commands. Set the absolute repo URL once the repo has
-#                         a public home; the anchor is stable.
-#
-# IMPORTANT — inert vs. firing. Alerts that reference a job that is not being
-# scraped (see the "Optional infrastructure targets" block in prometheus.yml)
-# return no data and therefore never fire. That is intentional: they are ready
-# the moment the exporter is added, and they do not page you for a missing
-# exporter. ApiDown, ApiHighErrorRate, ApiLatencyP99High, LlmSpendHigh,
-# CitationVerificationFailureRateHigh and RabbitHoleFailureRateHigh all work
-# with the API scrape alone.
+# The unbacked rules are preserved, commented, in alerts.todo.yml. Enable each
+# only once its prerequisite exists.
 
 groups:
-  # ═══════════════════════════════════════════════════════════════════════════
-  # API availability and latency
-  # ═══════════════════════════════════════════════════════════════════════════
-  - name: rhm-api-health
-    rules:
-      - alert: ApiDown
-        expr: up{job="rhm-api"} == 0
-        for: 2m
-        labels:
-          severity: critical
-          component: api
-        annotations:
-          summary: "API is not answering Prometheus scrapes"
-          description: >-
-            {{ $labels.instance }} has failed {{ $value }} scrapes for 2 minutes.
-            Either the API process is dead, or it is up but /metrics is not being
-            served (prometheus_client missing from the image, or setup_metrics
-            never called in create_app).
-          runbook: "deploy/RUNBOOK.md#alert-apidown"
-          runbook_url: "deploy/RUNBOOK.md#alert-apidown"
-
-      - alert: ApiHighErrorRate
-        expr: |
-          (
-            sum(rate(http_requests_total{job="rhm-api",status=~"5.."}[5m]))
-            /
-            clamp_min(sum(rate(http_requests_total{job="rhm-api"}[5m])), 0.001)
-          ) > 0.05
-        for: 5m
-        labels:
-          severity: critical
-          component: api
-        annotations:
-          summary: "More than 5% of API responses are 5xx"
-          description: >-
-            {{ $value | humanizePercentage }} of requests have returned 5xx over
-            the last 5 minutes. Usual causes, in order: Neo4j unreachable so
-            graph reads raise, Postgres pool exhausted, or an LLM provider
-            returning 429/500 on /chat and /narrative.
-          runbook: "deploy/RUNBOOK.md#alert-apihigherrorrate"
-          runbook_url: "deploy/RUNBOOK.md#alert-apihigherrorrate"
-
-      - alert: ApiLatencyP99High
-        expr: |
-          histogram_quantile(
-            0.99,
-            sum by (le) (
-              rate(http_request_duration_seconds_bucket{
-                job="rhm-api",
-                route!~".*narrative|.*devils-advocate|/api/v1/chat|/api/v1/export.*"
-              }[5m])
-            )
-          ) > 2
-        for: 10m
-        labels:
-          severity: warning
-          component: api
-        annotations:
-          summary: "p99 latency above 2s on non-LLM routes"
-          description: >-
-            p99 is {{ $value | humanizeDuration }} over 5 minutes, excluding the
-            routes that block on an LLM round-trip (chat, narrative,
-            devils-advocate, export) — those are expected to be slow. If this
-            fires, look at Neo4j query time and Postgres connection-pool waits
-            before touching the API code.
-          runbook: "deploy/RUNBOOK.md#alert-apilatencyp99high"
-          runbook_url: "deploy/RUNBOOK.md#alert-apilatencyp99high"
-
-  # ═══════════════════════════════════════════════════════════════════════════
-  # Pipeline (Celery + domain counters)
-  # ═══════════════════════════════════════════════════════════════════════════
-  - name: rhm-pipeline
-    rules:
-      # NOTE — this alert needs a Celery/Redis metrics exporter. Neither Celery
-      # nor the Redis broker exports Prometheus metrics on its own. Enable ONE of:
-      #
-      #   a) celery-exporter (danihodovic/celery-exporter) — talks to the broker
-      #      and exposes celery_queue_length{queue="crawl"}. Uncomment the
-      #      `celery` scrape job in prometheus.yml. This is the preferred option
-      #      because the metric is named exactly as below.
-      #
-      #   b) oliver006/redis_exporter — exposes redis_db_keys{db="db1"}, the
-      #      length of the broker's LIST keys. The crawl queue lives on Redis db 1
-      #      (CELERY_BROKER_URL=redis://redis:6379/1) under key `crawl`. That is
-      #      coarser (you would need `redis_list_length{key="crawl"}` from the
-      #      exporter's optional per-key collector) and is why (a) is preferred.
-      #
-      # Until one of those exists this rule has no series and stays silent.
-      - alert: WorkerQueueBacklog
-        expr: |
-          max by (queue) (celery_queue_length{queue=~"crawl|extraction|contradiction"}) > 200
-        for: 15m
-        labels:
-          severity: warning
-          component: workers
-        annotations:
-          summary: "Queue {{ $labels.queue }} has {{ $value }} pending tasks"
-          description: >-
-            The {{ $labels.queue }} queue has held more than 200 pending tasks for
-            15 minutes. Crawls are slow by nature, so a burst is normal; a
-            sustained backlog means the worker is down, wedged on a hung
-            Playwright page, or retrying a failing source. Scale that queue
-            (`docker compose up -d --scale worker-{{ $labels.queue }}=3` or
-            `fly scale count`), then find the stuck task.
-          runbook: "deploy/RUNBOOK.md#alert-workerqueuebacklog"
-          runbook_url: "deploy/RUNBOOK.md#alert-workerqueuebacklog"
-
-      - alert: WorkerQueueBacklogCritical
-        expr: |
-          max by (queue) (celery_queue_length{queue=~"crawl|extraction|contradiction"}) > 1000
-        for: 30m
-        labels:
-          severity: critical
-          component: workers
-        annotations:
-          summary: "Queue {{ $labels.queue }} is stalled at {{ $value }} tasks"
-          description: >-
-            Over 1000 tasks pending for 30 minutes on {{ $labels.queue }}. This is
-            no longer a burst. Check the worker container's logs for a retry loop
-            and confirm the container is running at all.
-          runbook: "deploy/RUNBOOK.md#alert-workerqueuebacklog"
-          runbook_url: "deploy/RUNBOOK.md#alert-workerqueuebacklog"
-
-      - alert: RabbitHoleFailureRateHigh
-        expr: |
-          (
-            sum(rabbit_holes_total{status="failed"})
-            /
-            clamp_min(sum(rabbit_holes_total), 1)
-          ) > 0.2
-        for: 30m
-        labels:
-          severity: warning
-          component: pipeline
-        annotations:
-          summary: "More than 20% of rabbit holes are in status=failed"
-          description: >-
-            {{ $value | humanizePercentage }} of rabbit holes are failed. This
-            gauge is only populated if the API calls set_rabbit_holes_by_status()
-            (or record_rabbit_hole()); if it reads 0, that wiring is missing rather
-            than the pipeline being healthy. When real, the cause is usually the
-            embedding provider (no key, wrong EMBEDDING_DIM) or a crawler that
-            returns nothing.
-          runbook: "deploy/RUNBOOK.md#alert-rabbitholefailureratehigh"
-          runbook_url: "deploy/RUNBOOK.md#alert-rabbitholefailureratehigh"
-
-  # ═══════════════════════════════════════════════════════════════════════════
-  # Datastores
-  # ═══════════════════════════════════════════════════════════════════════════
-  - name: rhm-datastores
-    rules:
-      # Requires the `neo4j` scrape job (NEO4J_metrics_prometheus_enabled=true).
-      # Without it there is no series and this never fires — which is why the API
-      # also reports neo4j reachability on /health and scripts/smoke.sh asserts it.
-      - alert: Neo4jDown
-        expr: up{job="neo4j"} == 0
-        for: 3m
-        labels:
-          severity: critical
-          component: neo4j
-        annotations:
-          summary: "Neo4j is not answering scrapes"
-          description: >-
-            Neo4j metrics endpoint has been down for 3 minutes. Every graph read
-            fails, so the API is degraded even though it still serves /health.
-            Check container state and the neo4j_logs volume for an OOM kill —
-            the compose file caps the heap at 1G and page cache at 512m.
-          runbook: "deploy/RUNBOOK.md#alert-neo4jdown"
-          runbook_url: "deploy/RUNBOOK.md#alert-neo4jdown"
-
-      - alert: PostgresDown
-        expr: up{job="postgres"} == 0
-        for: 3m
-        labels:
-          severity: critical
-          component: postgres
-        annotations:
-          summary: "Postgres exporter cannot reach the database"
-          description: >-
-            postgres_exporter has failed to scrape for 3 minutes. Rabbit holes,
-            jobs and billing rows are unavailable; the API will 5xx on any write.
-            Check `pg_isready`, the postgres_data volume, and disk space — a full
-            volume makes Postgres panic rather than degrade.
-          runbook: "deploy/RUNBOOK.md#alert-postgresdown"
-          runbook_url: "deploy/RUNBOOK.md#alert-postgresdown"
-
-      - alert: QdrantDown
-        expr: up{job="qdrant"} == 0
-        for: 3m
-        labels:
-          severity: warning
-          component: qdrant
-        annotations:
-          summary: "Qdrant is not answering scrapes"
-          description: >-
-            Vector search is unavailable. Retrieval returns nothing, so RAG chat
-            answers with "no evidence" (rag_queries_total{outcome="no_evidence"}
-            climbs) and extraction cannot upsert embeddings. The graph stays
-            intact; this is recoverable without data loss.
-          runbook: "deploy/RUNBOOK.md#alert-qdrantdown"
-          runbook_url: "deploy/RUNBOOK.md#alert-qdrantdown"
-
-  # ═══════════════════════════════════════════════════════════════════════════
-  # Host capacity
-  # ═══════════════════════════════════════════════════════════════════════════
-  - name: rhm-capacity
-    rules:
-      # Requires node-exporter (`node` job). On Fly.io use the Fly metrics
-      # endpoint instead, or skip this group — Fly volumes report differently.
-      - alert: DiskSpaceLow
-        expr: |
-          (
-            node_filesystem_avail_bytes{job="node",fstype!~"tmpfs|overlay|squashfs"}
-            /
-            node_filesystem_size_bytes{job="node",fstype!~"tmpfs|overlay|squashfs"}
-          ) < 0.15
-        for: 10m
-        labels:
-          severity: warning
-          component: host
-        annotations:
-          summary: "Less than 15% disk free on {{ $labels.mountpoint }}"
-          description: >-
-            {{ $value | humanizePercentage }} free on {{ $labels.mountpoint }}.
-            This stack grows in four places: neo4j_data, qdrant_data,
-            postgres_data and prometheus_data. Prometheus retention is the usual
-            culprit; check `docker system df` and the volume sizes, then prune.
-          runbook: "deploy/RUNBOOK.md#alert-diskspacelow"
-          runbook_url: "deploy/RUNBOOK.md#alert-diskspacelow"
-
-      - alert: DiskSpaceCritical
-        expr: |
-          (
-            node_filesystem_avail_bytes{job="node",fstype!~"tmpfs|overlay|squashfs"}
-            /
-            node_filesystem_size_bytes{job="node",fstype!~"tmpfs|overlay|squashfs"}
-          ) < 0.05
-        for: 5m
-        labels:
-          severity: critical
-          component: host
-        annotations:
-          summary: "Less than 5% disk free on {{ $labels.mountpoint }}"
-          description: >-
-            Postgres and Neo4j both corrupt or refuse writes when the volume
-            fills. Take a backup immediately if there is room, then free space.
-            Do not restart Neo4j before checking that neo4j_logs has room.
-          runbook: "deploy/RUNBOOK.md#alert-diskspacelow"
-          runbook_url: "deploy/RUNBOOK.md#alert-diskspacelow"
-
-  # ═══════════════════════════════════════════════════════════════════════════
-  # LLM spend and answer quality
-  # ═══════════════════════════════════════════════════════════════════════════
-  - name: rhm-llm
-    rules:
-      - alert: LlmSpendHigh
-        expr: sum(increase(llm_cost_usd_total[1h])) > 25
-        for: 10m
-        labels:
-          severity: warning
-          component: llm
-        annotations:
-          summary: 'LLM spend is ${{ $value | printf "%.2f" }}/hour'
-          description: >-
-            Spend over the last hour passed $25. At this rate the monthly bill is
-            ~$18k. Compare against MAX_COST_PER_RABBIT_HOLE (default $2.00) and
-            check which model is driving it — break the metric down by model:
-            sum by (model) (increase(llm_cost_usd_total[1h])). A runaway
-            contradiction run on claude-sonnet is the usual cause.
-          runbook: "deploy/RUNBOOK.md#alert-llmspendhigh"
-          runbook_url: "deploy/RUNBOOK.md#alert-llmspendhigh"
-
-      - alert: LlmSpendCritical
-        expr: sum(increase(llm_cost_usd_total[24h])) > 200
-        for: 30m
-        labels:
-          severity: critical
-          component: llm
-        annotations:
-          summary: 'LLM spend is ${{ $value | printf "%.2f" }} in 24h'
-          description: >-
-            Daily spend above $200. Either the token budget enforcement is not
-            wired (MAX_COST_PER_RABBIT_HOLE is a setting, not a guard — the caller
-            must check it), or a retry loop is re-running extraction. Consider
-            rotating the provider key to stop the bleed while you investigate.
-          runbook: "deploy/RUNBOOK.md#alert-llmspendhigh"
-          runbook_url: "deploy/RUNBOOK.md#alert-llmspendhigh"
-
-      - alert: CitationVerificationFailureRateHigh
-        expr: |
-          (
-            sum(rate(citation_unverified_total{job="rhm-api"}[15m]))
-            /
-            clamp_min(sum(rate(rag_queries_total{job="rhm-api",outcome="answered"}[15m])), 0.001)
-          ) > 0.5
-        for: 15m
-        labels:
-          severity: warning
-          component: rag
-        annotations:
-          summary: "RAG answers cite claims that were never retrieved"
-          description: >-
-            {{ $value | printf "%.2f" }} unverified citations per answered query
-            over 15 minutes — i.e. more than one bad citation for every two
-            answers. The model is inventing [claim:...] IDs, which breaks the
-            product's core promise that every claim traces to a source. Check
-            whether the prompt version changed, whether retrieval is returning
-            truncated claim IDs, and whether the evidence block is being cut off by
-            RAG_CONTEXT_BUDGET_TOKENS.
-          runbook: "deploy/RUNBOOK.md#alert-citationverificationfailureratehigh"
-          runbook_url: "deploy/RUNBOOK.md#alert-citationverificationfailureratehigh"
+- name: rhm-api-health
+  rules:
+  - alert: ApiDown
+    expr: up{job="rhm-api"} == 0
+    for: 2m
+    labels:
+      severity: critical
+      component: api
+    annotations:
+      summary: API is not answering Prometheus scrapes
+      description: '{{ $labels.instance }} has failed {{ $value }} scrapes for 2 minutes.
+        Either the API process is dead, or it is up but /metrics is not being served
+        (prometheus_client missing from the image, or setup_metrics never called in
+        create_app).'
+      runbook: deploy/RUNBOOK.md#alert-apidown
+      runbook_url: deploy/RUNBOOK.md#alert-apidown
+  - alert: ApiHighErrorRate
+    expr: "(\n  sum(rate(http_requests_total{job=\"rhm-api\",status=~\"5..\"}[5m]))\n\
+      \  /\n  clamp_min(sum(rate(http_requests_total{job=\"rhm-api\"}[5m])), 0.001)\n\
+      ) > 0.05\n"
+    for: 5m
+    labels:
+      severity: critical
+      component: api
+    annotations:
+      summary: More than 5% of API responses are 5xx
+      description: '{{ $value | humanizePercentage }} of requests have returned 5xx
+        over the last 5 minutes. Usual causes, in order: Neo4j unreachable so graph
+        reads raise, Postgres pool exhausted, or an LLM provider returning 429/500
+        on /chat and /narrative.'
+      runbook: deploy/RUNBOOK.md#alert-apihigherrorrate
+      runbook_url: deploy/RUNBOOK.md#alert-apihigherrorrate
+  - alert: ApiLatencyP99High
+    expr: "histogram_quantile(\n  0.99,\n  sum by (le) (\n    rate(http_request_duration_seconds_bucket{\n\
+      \      job=\"rhm-api\",\n      route!~\".*narrative|.*devils-advocate|/api/v1/chat|/api/v1/export.*\"\
+      \n    }[5m])\n  )\n) > 2\n"
+    for: 10m
+    labels:
+      severity: warning
+      component: api
+    annotations:
+      summary: p99 latency above 2s on non-LLM routes
+      description: "p99 is {{ $value | humanizeDuration }} over 5 minutes, excluding\
+        \ the routes that block on an LLM round-trip (chat, narrative, devils-advocate,\
+        \ export) \u2014 those are expected to be slow. If this fires, look at Neo4j\
+        \ query time and Postgres connection-pool waits before touching the API code."
+      runbook: deploy/RUNBOOK.md#alert-apilatencyp99high
+      runbook_url: deploy/RUNBOOK.md#alert-apilatencyp99high
+- name: rhm-llm
+  rules:
+  - alert: CitationVerificationFailureRateHigh
+    expr: "(\n  sum(rate(citation_unverified_total{job=\"rhm-api\"}[15m]))\n  /\n\
+      \  clamp_min(sum(rate(rag_queries_total{job=\"rhm-api\",outcome=\"answered\"\
+      }[15m])), 0.001)\n) > 0.5\n"
+    for: 15m
+    labels:
+      severity: warning
+      component: rag
+    annotations:
+      summary: RAG answers cite claims that were never retrieved
+      description: "{{ $value | printf \"%.2f\" }} unverified citations per answered\
+        \ query over 15 minutes \u2014 i.e. more than one bad citation for every two\
+        \ answers. The model is inventing [claim:...] IDs, which breaks the product's\
+        \ core promise that every claim traces to a source. Check whether the prompt\
+        \ version changed, whether retrieval is returning truncated claim IDs, and\
+        \ whether the evidence block is being cut off by RAG_CONTEXT_BUDGET_TOKENS."
+      runbook: deploy/RUNBOOK.md#alert-citationverificationfailureratehigh
+      runbook_url: deploy/RUNBOOK.md#alert-citationverificationfailureratehigh

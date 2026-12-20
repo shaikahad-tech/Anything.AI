@@ -170,6 +170,26 @@ class CitationVerdict:
         return self.resolved and self.supports_claim
 
 
+def _record_outcome(outcome: str, unverified: int = 0) -> None:
+    """
+    Increment the RAG outcome counters.
+
+    Audit C5: ``record_rag_query`` and ``record_unverified_citations`` were
+    defined and never called, so ``CitationVerificationFailureRateHigh`` and the
+    RAG dashboard panels had no series and could never fire or render. The import
+    is local and guarded so this module stays importable without
+    ``prometheus_client``.
+    """
+    try:
+        from app.metrics import record_rag_query, record_unverified_citations
+
+        record_rag_query(outcome)
+        if unverified:
+            record_unverified_citations(unverified)
+    except Exception:
+        log.debug("rag.metrics_unavailable", outcome=outcome)
+
+
 class RAGService:
     def __init__(self, deps: RAGDeps) -> None:
         self._deps = deps
@@ -190,6 +210,7 @@ class RAGService:
 
         claims = await self._deps.retriever.retrieve(rh_id, request.message)
         if not claims:
+            _record_outcome("no_evidence")
             return ChatResponse(
                 answer=NO_EVIDENCE_ANSWER,
                 sources=[],
@@ -220,6 +241,7 @@ class RAGService:
 
         answer_text = completion.text.strip()
         cited, citations = self._verify_citations(answer_text, claims)
+        _record_outcome("answered", unverified=sum(1 for c in citations if not c.verified))
 
         log.info(
             "rag.answered",
@@ -263,6 +285,7 @@ class RAGService:
             "raw evidence retrieved for your question:\n\n" + rendered
         )
         cited, citations = self._verify_citations(answer, shown)
+        _record_outcome("degraded")
         log.warning("rag.degraded_answer", retrieved=len(claims), shown=len(shown))
         return ChatResponse(
             answer=answer,

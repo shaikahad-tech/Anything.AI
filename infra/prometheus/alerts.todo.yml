@@ -1,0 +1,179 @@
+# Alert rules DISABLED because their metric has no producer in this
+# deployment. Each line names the prerequisite. Move a rule into alerts.yml
+# only when that prerequisite is met.
+
+# --- group: rhm-pipeline ---
+#   WorkerQueueBacklog: NEEDS a redis/celery exporter scraped as a job
+#   alert: WorkerQueueBacklog
+#   expr: 'max by (queue) (celery_queue_length{queue=~"crawl|extraction|contradiction"})
+#     > 200
+#   
+#     '
+#   for: 15m
+#   labels:
+#     severity: warning
+#     component: workers
+#   annotations:
+#     summary: Queue {{ $labels.queue }} has {{ $value }} pending tasks
+#     description: The {{ $labels.queue }} queue has held more than 200 pending tasks
+#       for 15 minutes. Crawls are slow by nature, so a burst is normal; a sustained backlog
+#       means the worker is down, wedged on a hung Playwright page, or retrying a failing
+#       source. Scale that queue (`docker compose up -d --scale worker-{{ $labels.queue
+#       }}=3` or `fly scale count`), then find the stuck task.
+#     runbook: deploy/RUNBOOK.md#alert-workerqueuebacklog
+#     runbook_url: deploy/RUNBOOK.md#alert-workerqueuebacklog
+
+#   WorkerQueueBacklogCritical: NEEDS a redis/celery exporter scraped as a job
+#   alert: WorkerQueueBacklogCritical
+#   expr: 'max by (queue) (celery_queue_length{queue=~"crawl|extraction|contradiction"})
+#     > 1000
+#   
+#     '
+#   for: 30m
+#   labels:
+#     severity: critical
+#     component: workers
+#   annotations:
+#     summary: Queue {{ $labels.queue }} is stalled at {{ $value }} tasks
+#     description: Over 1000 tasks pending for 30 minutes on {{ $labels.queue }}. This
+#       is no longer a burst. Check the worker container's logs for a retry loop and confirm
+#       the container is running at all.
+#     runbook: deploy/RUNBOOK.md#alert-workerqueuebacklog
+#     runbook_url: deploy/RUNBOOK.md#alert-workerqueuebacklog
+
+#   RabbitHoleFailureRateHigh: NEEDS set_rabbit_holes_by_status() called (e.g. from a scrape-time collector)
+#   alert: RabbitHoleFailureRateHigh
+#   expr: "(\n  sum(rabbit_holes_total{status=\"failed\"})\n  /\n  clamp_min(sum(rabbit_holes_total),\
+#     \ 1)\n) > 0.2\n"
+#   for: 30m
+#   labels:
+#     severity: warning
+#     component: pipeline
+#   annotations:
+#     summary: More than 20% of rabbit holes are in status=failed
+#     description: '{{ $value | humanizePercentage }} of rabbit holes are failed. This
+#       gauge is only populated if the API calls set_rabbit_holes_by_status() (or record_rabbit_hole());
+#       if it reads 0, that wiring is missing rather than the pipeline being healthy.
+#       When real, the cause is usually the embedding provider (no key, wrong EMBEDDING_DIM)
+#       or a crawler that returns nothing.'
+#     runbook: deploy/RUNBOOK.md#alert-rabbitholefailureratehigh
+#     runbook_url: deploy/RUNBOOK.md#alert-rabbitholefailureratehigh
+
+# --- group: rhm-datastores ---
+#   Neo4jDown: NEEDS the 'neo4j' scrape job (commented out in prometheus.yml)
+#   alert: Neo4jDown
+#   expr: up{job="neo4j"} == 0
+#   for: 3m
+#   labels:
+#     severity: critical
+#     component: neo4j
+#   annotations:
+#     summary: Neo4j is not answering scrapes
+#     description: "Neo4j metrics endpoint has been down for 3 minutes. Every graph read\
+#       \ fails, so the API is degraded even though it still serves /health. Check container\
+#       \ state and the neo4j_logs volume for an OOM kill \u2014 the compose file caps\
+#       \ the heap at 1G and page cache at 512m."
+#     runbook: deploy/RUNBOOK.md#alert-neo4jdown
+#     runbook_url: deploy/RUNBOOK.md#alert-neo4jdown
+
+#   PostgresDown: NEEDS the 'postgres' scrape job (commented out in prometheus.yml)
+#   alert: PostgresDown
+#   expr: up{job="postgres"} == 0
+#   for: 3m
+#   labels:
+#     severity: critical
+#     component: postgres
+#   annotations:
+#     summary: Postgres exporter cannot reach the database
+#     description: "postgres_exporter has failed to scrape for 3 minutes. Rabbit holes,\
+#       \ jobs and billing rows are unavailable; the API will 5xx on any write. Check\
+#       \ `pg_isready`, the postgres_data volume, and disk space \u2014 a full volume\
+#       \ makes Postgres panic rather than degrade."
+#     runbook: deploy/RUNBOOK.md#alert-postgresdown
+#     runbook_url: deploy/RUNBOOK.md#alert-postgresdown
+
+#   QdrantDown: NEEDS the 'qdrant' scrape job (commented out in prometheus.yml)
+#   alert: QdrantDown
+#   expr: up{job="qdrant"} == 0
+#   for: 3m
+#   labels:
+#     severity: warning
+#     component: qdrant
+#   annotations:
+#     summary: Qdrant is not answering scrapes
+#     description: Vector search is unavailable. Retrieval returns nothing, so RAG chat
+#       answers with "no evidence" (rag_queries_total{outcome="no_evidence"} climbs) and
+#       extraction cannot upsert embeddings. The graph stays intact; this is recoverable
+#       without data loss.
+#     runbook: deploy/RUNBOOK.md#alert-qdrantdown
+#     runbook_url: deploy/RUNBOOK.md#alert-qdrantdown
+
+# --- group: rhm-capacity ---
+#   DiskSpaceLow: NEEDS node-exporter scraped as a job
+#   alert: DiskSpaceLow
+#   expr: "(\n  node_filesystem_avail_bytes{job=\"node\",fstype!~\"tmpfs|overlay|squashfs\"\
+#     }\n  /\n  node_filesystem_size_bytes{job=\"node\",fstype!~\"tmpfs|overlay|squashfs\"\
+#     }\n) < 0.15\n"
+#   for: 10m
+#   labels:
+#     severity: warning
+#     component: host
+#   annotations:
+#     summary: Less than 15% disk free on {{ $labels.mountpoint }}
+#     description: '{{ $value | humanizePercentage }} free on {{ $labels.mountpoint }}.
+#       This stack grows in four places: neo4j_data, qdrant_data, postgres_data and prometheus_data.
+#       Prometheus retention is the usual culprit; check `docker system df` and the volume
+#       sizes, then prune.'
+#     runbook: deploy/RUNBOOK.md#alert-diskspacelow
+#     runbook_url: deploy/RUNBOOK.md#alert-diskspacelow
+
+#   DiskSpaceCritical: NEEDS node-exporter scraped as a job
+#   alert: DiskSpaceCritical
+#   expr: "(\n  node_filesystem_avail_bytes{job=\"node\",fstype!~\"tmpfs|overlay|squashfs\"\
+#     }\n  /\n  node_filesystem_size_bytes{job=\"node\",fstype!~\"tmpfs|overlay|squashfs\"\
+#     }\n) < 0.05\n"
+#   for: 5m
+#   labels:
+#     severity: critical
+#     component: host
+#   annotations:
+#     summary: Less than 5% disk free on {{ $labels.mountpoint }}
+#     description: Postgres and Neo4j both corrupt or refuse writes when the volume fills.
+#       Take a backup immediately if there is room, then free space. Do not restart Neo4j
+#       before checking that neo4j_logs has room.
+#     runbook: deploy/RUNBOOK.md#alert-diskspacelow
+#     runbook_url: deploy/RUNBOOK.md#alert-diskspacelow
+
+# --- group: rhm-llm ---
+#   LlmSpendHigh: NEEDS record_llm_cost() called from the LLM client, plus a worker /metrics endpoint
+#   alert: LlmSpendHigh
+#   expr: sum(increase(llm_cost_usd_total[1h])) > 25
+#   for: 10m
+#   labels:
+#     severity: warning
+#     component: llm
+#   annotations:
+#     summary: LLM spend is ${{ $value | printf "%.2f" }}/hour
+#     description: "Spend over the last hour passed $25. At this rate the monthly bill\
+#       \ is ~$18k. Compare against MAX_COST_PER_RABBIT_HOLE (default $2.00) and check\
+#       \ which model is driving it \u2014 break the metric down by model: sum by (model)\
+#       \ (increase(llm_cost_usd_total[1h])). A runaway contradiction run on claude-sonnet\
+#       \ is the usual cause."
+#     runbook: deploy/RUNBOOK.md#alert-llmspendhigh
+#     runbook_url: deploy/RUNBOOK.md#alert-llmspendhigh
+
+#   LlmSpendCritical: NEEDS record_llm_cost() called from the LLM client, plus a worker /metrics endpoint
+#   alert: LlmSpendCritical
+#   expr: sum(increase(llm_cost_usd_total[24h])) > 200
+#   for: 30m
+#   labels:
+#     severity: critical
+#     component: llm
+#   annotations:
+#     summary: LLM spend is ${{ $value | printf "%.2f" }} in 24h
+#     description: "Daily spend above $200. Either the token budget enforcement is not\
+#       \ wired (MAX_COST_PER_RABBIT_HOLE is a setting, not a guard \u2014 the caller\
+#       \ must check it), or a retry loop is re-running extraction. Consider rotating\
+#       \ the provider key to stop the bleed while you investigate."
+#     runbook: deploy/RUNBOOK.md#alert-llmspendhigh
+#     runbook_url: deploy/RUNBOOK.md#alert-llmspendhigh
