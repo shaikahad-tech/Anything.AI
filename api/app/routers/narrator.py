@@ -4,44 +4,58 @@ from __future__ import annotations
 
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel
-from sqlalchemy.ext.asyncio import AsyncSession
+from fastapi import APIRouter, HTTPException, status
 
 from app.auth import CurrentUser
-from app.db.postgres import get_db
-from app.routers.rabbitholes import _get_owned_rh
+from app.deps import DBDep
+from app.middleware.rate_limit import llm_limiter
+from app.routers.rabbitholes import get_owned_rabbit_hole
 from app.services.narrator import NarratorService
+from rhm_llm_client import LLMNotConfigured
+from rhm_shared_types.models import NarrativeResponse, NarrativeType
 
 router = APIRouter(tags=["narrator"])
 
 
-class NarrativeResponse(BaseModel):
-    text: str
-    type: str  # "narrative" | "devils_advocate"
-
-
-@router.post("/rabbitholes/{rabbit_hole_id}/narrative", response_model=NarrativeResponse)
+@router.post(
+    "/rabbitholes/{rabbit_hole_id}/narrative", response_model=NarrativeResponse
+)
 async def generate_narrative(
     rabbit_hole_id: uuid.UUID,
     user: CurrentUser,
-    db: AsyncSession = Depends(get_db),
+    db: DBDep,
 ) -> NarrativeResponse:
     """Generate a documentary-style AI narrative walkthrough of this rabbit hole."""
-    rh = await _get_owned_rh(rabbit_hole_id, user.id, db)
-    svc = NarratorService()
-    text = await svc.generate_narrative(str(rabbit_hole_id), rh.topic)
-    return NarrativeResponse(text=text, type="narrative")
+    rh = await get_owned_rabbit_hole(rabbit_hole_id, user.id, db)
+    await llm_limiter.check(f"narrative:{user.id}")
+
+    try:
+        text = await NarratorService().generate_narrative(str(rh.id), rh.topic)
+    except LLMNotConfigured as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"No language model is configured: {exc}",
+        ) from exc
+    return NarrativeResponse(text=text, type=NarrativeType.NARRATIVE)
 
 
-@router.post("/rabbitholes/{rabbit_hole_id}/devils-advocate", response_model=NarrativeResponse)
+@router.post(
+    "/rabbitholes/{rabbit_hole_id}/devils-advocate", response_model=NarrativeResponse
+)
 async def generate_devils_advocate(
     rabbit_hole_id: uuid.UUID,
     user: CurrentUser,
-    db: AsyncSession = Depends(get_db),
+    db: DBDep,
 ) -> NarrativeResponse:
     """Generate a Devil's Advocate brief arguing the minority/contrarian reading."""
-    rh = await _get_owned_rh(rabbit_hole_id, user.id, db)
-    svc = NarratorService()
-    text = await svc.generate_devils_advocate(str(rabbit_hole_id), rh.topic)
-    return NarrativeResponse(text=text, type="devils_advocate")
+    rh = await get_owned_rabbit_hole(rabbit_hole_id, user.id, db)
+    await llm_limiter.check(f"devils_advocate:{user.id}")
+
+    try:
+        text = await NarratorService().generate_devils_advocate(str(rh.id), rh.topic)
+    except LLMNotConfigured as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"No language model is configured: {exc}",
+        ) from exc
+    return NarrativeResponse(text=text, type=NarrativeType.DEVILS_ADVOCATE)

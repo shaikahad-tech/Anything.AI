@@ -9,12 +9,13 @@ from sqlalchemy import (
     JSON,
     Boolean,
     DateTime,
-    Enum,
     Float,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
+    UniqueConstraint,
     func,
 )
 from sqlalchemy.dialects.postgresql import UUID
@@ -61,6 +62,10 @@ class RabbitHole(Base):
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
     )
 
+    __table_args__ = (
+        Index("ix_rabbit_holes_user_created", "user_id", "created_at"),
+    )
+
     user: Mapped[User] = relationship(back_populates="rabbit_holes")
     jobs: Mapped[list[Job]] = relationship(back_populates="rabbit_hole", cascade="all, delete-orphan")
     sources: Mapped[list[Source]] = relationship(back_populates="rabbit_hole", cascade="all, delete-orphan")
@@ -68,6 +73,11 @@ class RabbitHole(Base):
 
 class Source(Base):
     __tablename__ = "sources"
+    # A page is one source per rabbit hole. Without this, every re-crawl created
+    # a duplicate row and double-counted source_count.
+    __table_args__ = (
+        UniqueConstraint("rabbit_hole_id", "url", name="uq_sources_rh_url"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     rabbit_hole_id: Mapped[uuid.UUID] = mapped_column(
@@ -111,8 +121,12 @@ class AuditLog(Base):
     __tablename__ = "audit_log"
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    user_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
-    rabbit_hole_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), index=True
+    )
+    rabbit_hole_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("rabbit_holes.id", ondelete="SET NULL"), index=True
+    )
     action: Mapped[str] = mapped_column(String(128), nullable=False)
     details: Mapped[dict] = mapped_column(JSON, default=dict)  # type: ignore[type-arg]
     ip_address: Mapped[str | None] = mapped_column(String(64))
@@ -123,8 +137,15 @@ class BillingUsage(Base):
     __tablename__ = "billing_usage"
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    user_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False, index=True)
-    rabbit_hole_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False, index=True)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    rabbit_hole_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("rabbit_holes.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
     model: Mapped[str] = mapped_column(String(128), nullable=False)
     input_tokens: Mapped[int] = mapped_column(Integer, default=0)
     output_tokens: Mapped[int] = mapped_column(Integer, default=0)

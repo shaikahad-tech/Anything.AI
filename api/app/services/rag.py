@@ -1,131 +1,251 @@
 """
-RAG (Retrieval-Augmented Generation) service.
-Retrieves relevant claims from Qdrant, then generates a grounded answer via Claude.
+RAG service — retrieve grounded evidence, generate an answer, verify citations.
+
+What changed from the original, and why:
+
+* **Tenant scoping is enforced here, not assumed.** The old service accepted a
+  ``user_id`` and never read it, so any authenticated caller could chat over any
+  rabbit hole by guessing a UUID.
+* **Citations are verified after generation.** The model is told to cite
+  ``[claim:ID]``; we then parse the answer and check every ID against the set we
+  actually retrieved. Unverifiable citations are reported as such rather than
+  silently returned as fact.
+* **``claim_ids`` means "claims the answer cited"**, not "everything retrieved".
+  The old field returned all ten retrieved IDs regardless of use.
+* **The LLM is optional at import time.** A missing key degrades to an explicit,
+  actionable error instead of a stack trace on first request.
 """
 
 from __future__ import annotations
 
+import re
 import uuid
+from dataclasses import dataclass
 
-import anthropic
 import structlog
-from qdrant_client import AsyncQdrantClient
-from qdrant_client.models import Filter, FieldCondition, MatchValue
 
-from app.config import settings
-from rhm_shared_types.models import ChatRequest, ChatResponse, SourceResponse
+from app.services.retrieval import ClaimRetriever, RetrievedClaim
+from rhm_llm_client import ChatClient, LLMError, LLMNotConfigured, quality_model
+from rhm_shared_types.models import (
+    ChatRequest,
+    ChatResponse,
+    Citation,
+    SourceResponse,
+)
 
 log = structlog.get_logger(__name__)
 
-COLLECTION_NAME = "claims"
-TOP_K = 10
+# [claim:abc-123] or [claim:abc-123,def-456]
+CITATION_RE = re.compile(r"\[claim:([^\]\s]+)\]")
+
+SYSTEM_PROMPT = """\
+You are a research assistant answering strictly from the supplied evidence.
+
+Rules:
+1. Every factual assertion must carry the claim ID it came from, written exactly
+   as [claim:<id>] using only IDs present in the evidence. Never invent an ID.
+2. If two pieces of evidence disagree, say so explicitly and name both sides.
+   Never flatten a disagreement into a single confident statement.
+3. Never present a contested claim as settled fact.
+4. If the evidence does not answer the question, say so plainly and stop. Do not
+   fill the gap with general knowledge.
+5. Be concise. Two to five short paragraphs, or a short list when enumerating.
+6. Distinguish source credibility when it is provided and relevant.
+
+You may use the phrase "the evidence does not cover this" freely. That is a good
+answer, not a failure.
+"""
+
+NO_EVIDENCE_ANSWER = (
+    "This rabbit hole does not contain evidence that answers that question. "
+    "Try a different phrasing, expand the graph from a related node, or run a "
+    "deeper crawl on the topic."
+)
+
+
+@dataclass(slots=True)
+class RAGDeps:
+    """Everything the service needs, injected so tests can substitute fakes."""
+
+    retriever: ClaimRetriever
+    chat: ChatClient
 
 
 class RAGService:
-    def __init__(self) -> None:
-        self._qdrant = AsyncQdrantClient(url=settings.QDRANT_URL, api_key=settings.QDRANT_API_KEY or None)
-        self._anthropic = anthropic.AsyncAnthropic(api_key=settings.ANTHROPIC_API_KEY)
+    def __init__(self, deps: RAGDeps) -> None:
+        self._deps = deps
 
-    async def answer(self, request: ChatRequest, user_id: uuid.UUID) -> ChatResponse:
-        # 1. Embed the query
-        embedding = await self._embed(request.message)
+    async def answer(
+        self,
+        request: ChatRequest,
+        *,
+        rabbit_hole_id: uuid.UUID,
+    ) -> ChatResponse:
+        """
+        ``rabbit_hole_id`` is passed separately from ``request`` on purpose: the
+        router resolves it against the caller's ownership first, so the service
+        never trusts an ID straight off the wire.
+        """
+        conversation_id = request.conversation_id or uuid.uuid4()
+        rh_id = str(rabbit_hole_id)
 
-        # 2. Retrieve relevant claims filtered by rabbit_hole_id
-        results = await self._qdrant.search(
-            collection_name=COLLECTION_NAME,
-            query_vector=embedding,
-            query_filter=Filter(
-                must=[
-                    FieldCondition(
-                        key="rabbit_hole_id",
-                        match=MatchValue(value=str(request.rabbit_hole_id)),
-                    )
-                ]
-            ),
-            limit=TOP_K,
-            with_payload=True,
-        )
-
-        if not results:
+        claims = await self._deps.retriever.retrieve(rh_id, request.message)
+        if not claims:
             return ChatResponse(
-                answer="No relevant claims found in this rabbit hole for your question.",
+                answer=NO_EVIDENCE_ANSWER,
                 sources=[],
                 claim_ids=[],
-                conversation_id=request.conversation_id or uuid.uuid4(),
+                conversation_id=conversation_id,
+                citations=[],
             )
 
-        # 3. Build context
-        context_parts = []
-        claim_ids = []
-        source_ids_seen: set[str] = set()
-        sources: list[SourceResponse] = []
+        evidence = self._build_evidence(claims)
+        messages = self._build_messages(request, evidence)
 
-        for hit in results:
-            payload = hit.payload or {}
-            claim_id = payload.get("claim_id", "")
-            claim_text = payload.get("text", "")
-            source_url = payload.get("source_url", "")
-            source_id = payload.get("source_id", "")
-
-            claim_ids.append(claim_id)
-            context_parts.append(
-                f"[claim:{claim_id}] (source: {source_url})\n{claim_text}"
+        try:
+            completion = await self._deps.chat.complete(
+                system=SYSTEM_PROMPT,
+                messages=messages,
+                model=quality_model(),
+                max_tokens=1024,
+                temperature=0.1,
             )
-            if source_id not in source_ids_seen:
-                source_ids_seen.add(source_id)
-                sources.append(
-                    SourceResponse(
-                        id=uuid.UUID(source_id) if source_id else uuid.uuid4(),
-                        url=source_url,
-                        source_type=payload.get("source_type", "article"),
-                        title=payload.get("source_title"),
-                        author=None,
-                        published_at=None,
-                        credibility_score=payload.get("credibility_score"),
-                        bias_score=None,
-                        retrieved_at=None,  # type: ignore[arg-type]
-                    )
-                )
+        except LLMNotConfigured as exc:
+            log.error("rag.llm_not_configured", error=str(exc))
+            raise
+        except LLMError as exc:
+            log.error("rag.generation_failed", error=str(exc))
+            # Degrade to the evidence itself rather than a 500. The user still
+            # gets something truthful and clearly labelled.
+            return ChatResponse(
+                answer=(
+                    "The language model is unavailable right now, so here is the "
+                    "raw evidence retrieved for your question:\n\n"
+                    + "\n".join(f"- [{c.claim_id}] {c.text} ({c.source_url})" for c in claims[:5])
+                ),
+                sources=self._dedupe_sources(claims),
+                claim_ids=[c.claim_id for c in claims[:5]],
+                conversation_id=conversation_id,
+                citations=[
+                    Citation(claim_id=c.claim_id, verified=True, source_url=c.source_url)
+                    for c in claims[:5]
+                ],
+            )
 
-        context = "\n\n".join(context_parts)
+        answer_text = completion.text.strip()
+        cited, citations = self._verify_citations(answer_text, claims)
 
-        # 4. Generate answer
-        system_prompt = (
-            "You are a research assistant grounded strictly in the provided evidence. "
-            "Rules: cite claim IDs as [claim:{id}] for every assertion. "
-            "If sources disagree, surface the disagreement explicitly — never flatten it. "
-            "Never present a contested claim as settled truth. "
-            "If the evidence does not answer the question, say so directly."
+        log.info(
+            "rag.answered",
+            rabbit_hole_id=rh_id,
+            retrieved=len(claims),
+            cited=len(cited),
+            unverified=sum(1 for c in citations if not c.verified),
+            cost_usd=round(completion.cost_usd, 6),
         )
-        user_message = (
-            f"Question: {request.message}\n\n"
-            f"Evidence (from the knowledge graph):\n{context}"
-        )
-
-        response = await self._anthropic.messages.create(
-            model="claude-haiku-4-5",
-            max_tokens=1024,
-            system=system_prompt,
-            messages=[{"role": "user", "content": user_message}],
-        )
-        answer_text = response.content[0].text if response.content else "No answer generated."
 
         return ChatResponse(
             answer=answer_text,
-            sources=sources,
-            claim_ids=claim_ids,
-            conversation_id=request.conversation_id or uuid.uuid4(),
+            sources=self._dedupe_sources(claims),
+            claim_ids=cited,
+            conversation_id=conversation_id,
+            citations=citations,
         )
 
-    async def _embed(self, text: str) -> list[float]:
-        """Embed text using Voyage AI (preferred) or OpenAI as fallback."""
-        if settings.VOYAGE_API_KEY:
-            import voyageai
-            vo = voyageai.AsyncClient(api_key=settings.VOYAGE_API_KEY)
-            result = await vo.embed([text], model="voyage-3")
-            return result.embeddings[0]
-        else:
-            import openai
-            client = openai.AsyncOpenAI(api_key=settings.OPENAI_API_KEY)
-            resp = await client.embeddings.create(input=text, model="text-embedding-3-small")
-            return resp.data[0].embedding
+    # ------------------------------------------------------------------
+    # Prompt assembly
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _build_evidence(claims: list[RetrievedClaim]) -> str:
+        parts: list[str] = []
+        for claim in claims:
+            credibility = (
+                f", credibility {claim.credibility_score:.2f}"
+                if claim.credibility_score is not None
+                else ""
+            )
+            parts.append(
+                f"[claim:{claim.claim_id}]\n"
+                f"Claim: {claim.text}\n"
+                f"Source: {claim.source_title or claim.source_url} "
+                f"({claim.source_url}, type: {claim.source_type}{credibility})"
+            )
+        return "\n\n".join(parts)
+
+    @staticmethod
+    def _build_messages(request: ChatRequest, evidence: str) -> list[dict[str, str]]:
+        messages: list[dict[str, str]] = []
+        for turn in request.history[-8:]:
+            messages.append({"role": turn.role, "content": turn.content})
+        messages.append(
+            {
+                "role": "user",
+                "content": (
+                    f"Question: {request.message}\n\n"
+                    f"Evidence from the knowledge graph:\n\n{evidence}"
+                ),
+            }
+        )
+        return messages
+
+    # ------------------------------------------------------------------
+    # Citation verification
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _verify_citations(
+        answer: str, claims: list[RetrievedClaim]
+    ) -> tuple[list[str], list[Citation]]:
+        """
+        Parse cited IDs out of the answer and check them against retrieval.
+
+        A cited ID that was never retrieved is a hallucination — it is surfaced
+        with ``verified=False`` rather than dropped, so the caller can show it and
+        so it shows up in metrics.
+        """
+        by_id = {c.claim_id: c for c in claims}
+        seen: list[str] = []
+        citations: list[Citation] = []
+
+        for match in CITATION_RE.finditer(answer):
+            for raw_id in match.group(1).split(","):
+                claim_id = raw_id.strip()
+                if not claim_id or claim_id in seen:
+                    continue
+                seen.append(claim_id)
+                found = by_id.get(claim_id)
+                citations.append(
+                    Citation(
+                        claim_id=claim_id,
+                        verified=found is not None,
+                        source_url=found.source_url if found else None,
+                    )
+                )
+
+        return seen, citations
+
+    @staticmethod
+    def _dedupe_sources(claims: list[RetrievedClaim]) -> list[SourceResponse]:
+        sources: list[SourceResponse] = []
+        seen: set[str] = set()
+        for claim in claims:
+            if claim.source_id in seen:
+                continue
+            seen.add(claim.source_id)
+            try:
+                source_uuid = uuid.UUID(claim.source_id)
+            except (ValueError, AttributeError, TypeError):
+                # A malformed source id must not take down the whole answer.
+                log.warning("rag.bad_source_id", source_id=claim.source_id)
+                continue
+            sources.append(
+                SourceResponse(
+                    id=source_uuid,
+                    url=claim.source_url,
+                    source_type=claim.source_type,
+                    title=claim.source_title,
+                    credibility_score=claim.credibility_score,
+                )
+            )
+        return sources

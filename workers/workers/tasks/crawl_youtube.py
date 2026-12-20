@@ -10,16 +10,20 @@ from __future__ import annotations
 
 import os
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime
 
 import structlog
 from googleapiclient.discovery import build
-from youtube_transcript_api import YouTubeTranscriptApi, TranscriptsDisabled, NoTranscriptFound
+from youtube_transcript_api import (
+    NoTranscriptFound,
+    TranscriptsDisabled,
+    YouTubeTranscriptApi,
+)
 
 from workers.celery_app import app
+from workers.utils.db import insert_source
 from workers.utils.pubsub import publish_ws
 from workers.utils.s3 import upload_blob
-from workers.utils.db import insert_source
 
 log = structlog.get_logger(__name__)
 
@@ -91,7 +95,9 @@ def crawl_youtube_task(
             blob_key = f"blobs/{rabbit_hole_id}/youtube_{video_id}.txt"
             upload_blob(blob_key, full_text.encode())
 
-            source_id = str(uuid.uuid4())
+            source_id = str(
+                uuid.uuid5(uuid.NAMESPACE_URL, f"rhm:source:{rabbit_hole_id}:{url}")
+            )
             insert_source({
                 "id": source_id,
                 "rabbit_hole_id": rabbit_hole_id,
@@ -113,7 +119,7 @@ def crawl_youtube_task(
                     "url": url,
                     "source_type": "youtube",
                 },
-                "timestamp": datetime.utcnow().isoformat(),
+                "timestamp": datetime.now(UTC).isoformat(),
             })
 
             extraction_task.apply_async(

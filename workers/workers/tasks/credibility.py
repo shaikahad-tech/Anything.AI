@@ -13,7 +13,6 @@ Bias score is a range estimate, not a single number — always presented as unce
 from __future__ import annotations
 
 import os
-from datetime import datetime, timezone
 from urllib.parse import urlparse
 
 import structlog
@@ -29,7 +28,7 @@ NEO4J_USER = os.environ.get("NEO4J_USER", "neo4j")
 NEO4J_PASSWORD = os.environ.get("NEO4J_PASSWORD", "rabbitholepass")
 SYNC_DATABASE_URL = os.environ.get("SYNC_DATABASE_URL", "postgresql://rhm:rhm@localhost:5432/rabbithole")
 
-# Domain reputation tiers (0.0–1.0)
+# Domain reputation tiers (0.0-1.0)
 DOMAIN_TIERS: dict[str, float] = {
     # Tier 1 — high credibility reference sources
     "reuters.com": 0.92,
@@ -104,8 +103,7 @@ def _extract_domain(url: str) -> str:
         parsed = urlparse(url)
         netloc = parsed.netloc.lower()
         # Strip www.
-        if netloc.startswith("www."):
-            netloc = netloc[4:]
+        netloc = netloc.removeprefix("www.")
         return netloc
     except Exception:
         return ""

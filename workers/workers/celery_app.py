@@ -10,9 +10,9 @@ from __future__ import annotations
 
 import os
 
+import structlog
 from celery import Celery
 from celery.signals import worker_ready
-import structlog
 
 log = structlog.get_logger(__name__)
 

@@ -12,8 +12,7 @@ from __future__ import annotations
 import hashlib
 import os
 import uuid
-from datetime import datetime
-from typing import Optional
+from datetime import UTC, datetime
 from urllib.parse import urlparse
 
 import httpx
@@ -22,9 +21,9 @@ import trafilatura
 from protego import Protego
 
 from workers.celery_app import app
+from workers.utils.db import insert_source
 from workers.utils.pubsub import publish_ws
 from workers.utils.s3 import upload_blob
-from workers.utils.db import update_job_status, insert_source
 
 log = structlog.get_logger(__name__)
 
@@ -74,7 +73,12 @@ async def _crawl_article_async(task, rabbit_hole_id: str, query: str, depth: int
                 blob_key = f"blobs/{rabbit_hole_id}/{hashlib.sha256(url.encode()).hexdigest()}.html"
                 await upload_blob(blob_key, raw_html.encode())
 
-                source_id = str(uuid.uuid4())
+                # Deterministic from the URL: re-crawling the same page updates
+                # the existing source instead of creating a duplicate row and a
+                # duplicate claim set.
+                source_id = str(
+                    uuid.uuid5(uuid.NAMESPACE_URL, f"rhm:source:{rabbit_hole_id}:{url}")
+                )
                 await insert_source({
                     "id": source_id,
                     "rabbit_hole_id": rabbit_hole_id,
@@ -96,7 +100,7 @@ async def _crawl_article_async(task, rabbit_hole_id: str, query: str, depth: int
                         "url": url,
                         "source_type": "article",
                     },
-                    "timestamp": datetime.utcnow().isoformat(),
+                    "timestamp": datetime.now(UTC).isoformat(),
                 })
 
                 # Dispatch extraction
@@ -108,6 +112,7 @@ async def _crawl_article_async(task, rabbit_hole_id: str, query: str, depth: int
                         "text": text,
                         "source_type": "article",
                         "published_at": metadata.get("date"),
+                        "source_title": metadata.get("title"),
                     },
                     queue="extraction",
                 )
@@ -166,10 +171,13 @@ async def _ddg_search(query: str, max_results: int) -> list[str]:
             results = []
             for u in urls:
                 parsed = urlparse(u)
-                if parsed.netloc and "duckduckgo" not in parsed.netloc:
-                    if u not in seen:
-                        seen.add(u)
-                        results.append(u)
+                if (
+                    parsed.netloc
+                    and "duckduckgo" not in parsed.netloc
+                    and u not in seen
+                ):
+                    seen.add(u)
+                    results.append(u)
                 if len(results) >= max_results:
                     break
             return results

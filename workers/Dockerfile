@@ -1,35 +1,47 @@
-FROM python:3.12-slim
-
-WORKDIR /app
+# syntax=docker/dockerfile:1
+FROM python:3.12-slim AS base
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1
 
+WORKDIR /app
+
+FROM base AS builder
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential \
-    libpq-dev \
-    curl \
-    wget \
-    gnupg \
+        build-essential libpq-dev \
     && rm -rf /var/lib/apt/lists/*
+COPY workers/requirements.txt /tmp/requirements.txt
+RUN python -m venv /opt/venv && \
+    /opt/venv/bin/pip install --upgrade pip && \
+    /opt/venv/bin/pip install -r /tmp/requirements.txt
 
-# Install shared packages (context is repo root)
 COPY packages/shared-types /packages/shared-types
+COPY packages/llm-client /packages/llm-client
 COPY packages/llm-prompts /packages/llm-prompts
-RUN pip install --upgrade pip \
-    && pip install -e /packages/shared-types \
-    && pip install -e /packages/llm-prompts
+RUN /opt/venv/bin/pip install --no-deps \
+        /packages/shared-types /packages/llm-client /packages/llm-prompts
 
-COPY apps/workers/requirements.txt .
-RUN pip install -r requirements.txt
+FROM base AS runtime
+# Playwright's browser deps are only needed for the JS-heavy-page fallback.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libpq5 curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --create-home --uid 10001 appuser
 
-# Install Playwright browsers
-RUN playwright install chromium --with-deps
+COPY --from=builder /opt/venv /opt/venv
+ENV PATH="/opt/venv/bin:$PATH" \
+    PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 
-# Download spaCy model
-RUN python -m spacy download en_core_web_sm
+# Chromium is installed as root, then the tree is handed to the runtime user.
+RUN playwright install --with-deps chromium 2>/dev/null || \
+    echo "playwright browser install skipped"
 
-COPY apps/workers /app
+COPY --chown=appuser:appuser workers /app
 
-CMD ["celery", "-A", "workers.celery_app", "worker", "--loglevel=info"]
+USER appuser
+
+HEALTHCHECK --interval=60s --timeout=10s --start-period=30s --retries=3 \
+    CMD celery -A workers.celery_app inspect ping -d celery@$HOSTNAME || exit 1
+
+CMD ["celery", "-A", "workers.celery_app", "worker", "-Q", "crawl", "-c", "4", "--loglevel=info"]

@@ -1,26 +1,33 @@
+# --- Tasks ---
 celery[redis]==5.4.0
-kombu==5.3.4
-pydantic==2.7.4
-pydantic-settings==2.3.4
-sqlalchemy[asyncio]==2.0.31
-asyncpg==0.29.0
-neo4j==5.20.0
-qdrant-client==1.9.2
-anthropic==0.28.1
-openai==1.35.3
-voyageai==0.2.3
-spacy==3.7.5
-trafilatura==1.9.0
-playwright==1.44.0
-praw==7.7.1
-youtube-transcript-api==0.6.2
-google-api-python-client==2.132.0
-arxiv==2.1.3
+kombu==5.4.0
+
+# --- Persistence ---
+sqlalchemy==2.0.36
+psycopg2-binary==2.9.10
+neo4j==5.27.0
+boto3==1.35.90
+
+# --- HTTP ---
+httpx==0.28.1
+
+# --- Crawling ---
+trafilatura==1.12.0
+playwright==1.49.1
 protego==0.3.1
-boto3==1.34.144
-httpx==0.27.0
-structlog==24.2.0
-langfuse==2.28.0
-tenacity==8.3.0
-sentry-sdk==2.5.1
-opentelemetry-api==1.24.0
+praw==7.8.1
+youtube-transcript-api==0.6.3
+arxiv==2.1.3
+google-api-python-client==2.156.0
+
+# --- Observability / resilience ---
+structlog==24.4.0
+tenacity==9.0.0
+sentry-sdk==2.19.2
+
+# --- Local packages (installed from the repo, not PyPI) ---
+#   pip install -e packages/shared-types -e packages/llm-client -e packages/llm-prompts
+#
+# NOTE: anthropic, openai, voyageai and qdrant-client are deliberately absent.
+# All provider access goes through rhm_llm_client over plain HTTP, so any
+# OpenAI-compatible endpoint works and no vendor SDK is pinned.

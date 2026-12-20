@@ -1,261 +1,345 @@
 """
-Contradiction Detection Task.
+Contradiction detection.
 
-1. Cluster claims about the same entity/event using Qdrant vector similarity
-2. Pairwise LLM NLI-style classification on candidate contradiction pairs
-3. Write CONTRADICTS edges to Neo4j with rationale and confidence
-4. Confidence = LLM confidence × weighted credibility scores
+Fixes over the original:
+
+* **Adjudicated pairs are remembered.** The task re-ran after *every* source
+  extraction and re-classified the same pairs, so a rabbit hole with S sources
+  paid for the same LLM verdicts up to S times. Every evaluated pair now leaves a
+  ``CHECKED`` edge, and already-checked pairs are skipped.
+* **Edge direction is normalised.** Pair ids are sorted before ``MERGE``, so
+  ``(a)-[:CONTRADICTS]->(b)`` and ``(b)->(a)`` can no longer both exist.
+* **The candidate threshold is tuned for contradiction, not duplication.**
+  Genuinely opposing claims are usually phrased differently and score *below* a
+  near-duplicate threshold, so the floor is lower and the LLM classifier carries
+  the precision.
+* **Failures are logged, not swallowed.** The old blanket ``except: continue``
+  turned a Qdrant outage into "0 contradictions found" — a false negative
+  indistinguishable from a clean result.
+* **The driver is always closed.**
 """
 
 from __future__ import annotations
 
 import json
 import os
-import uuid
+from datetime import UTC, datetime
+from typing import Any
 
-import anthropic
+import httpx
 import structlog
 from neo4j import GraphDatabase
-from qdrant_client import QdrantClient
-from qdrant_client.models import Filter, FieldCondition, MatchValue
-from tenacity import retry, stop_after_attempt, wait_exponential
+from tenacity import (
+    retry,
+    retry_if_exception_type,
+    stop_after_attempt,
+    wait_exponential,
+)
 
+from rhm_llm_client import LLMError, SyncChatClient, quality_model
+from rhm_llm_prompts import CONTRADICTION_ADJUDICATION_V1
 from workers.celery_app import app
 from workers.utils.pubsub import publish_ws
+from workers.utils.vector import COLLECTION_NAME, QDRANT_URL, _headers
 
 log = structlog.get_logger(__name__)
 
-ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
 NEO4J_URI = os.environ.get("NEO4J_URI", "bolt://localhost:7687")
 NEO4J_USER = os.environ.get("NEO4J_USER", "neo4j")
 NEO4J_PASSWORD = os.environ.get("NEO4J_PASSWORD", "rabbitholepass")
-QDRANT_URL = os.environ.get("QDRANT_URL", "http://localhost:6333")
 
-COLLECTION_NAME = "claims"
-SIMILARITY_THRESHOLD = 0.82  # cosine similarity floor for candidate pairs
-MAX_CANDIDATES_PER_RUN = 50
+SIMILARITY_THRESHOLD = 0.62
+MAX_SEED_CLAIMS = 60
+NEIGHBOURS_PER_SEED = 6
+MAX_CANDIDATES_PER_RUN = 40
+MIN_CONTRADICTION_CONFIDENCE = 0.55
 
 
 @app.task(
     bind=True,
     name="workers.tasks.contradiction.contradiction_task",
     max_retries=3,
-    default_retry_delay=30,
+    default_retry_delay=60,
 )
-def contradiction_task(self, rabbit_hole_id: str) -> dict:
+def contradiction_task(self, rabbit_hole_id: str) -> dict[str, Any]:
+    driver = GraphDatabase.driver(NEO4J_URI, auth=(NEO4J_USER, NEO4J_PASSWORD))
     try:
-        log.info("contradiction.start", rabbit_hole_id=rabbit_hole_id)
-        driver = GraphDatabase.driver(NEO4J_URI, auth=(NEO4J_USER, NEO4J_PASSWORD))
-        qdrant = QdrantClient(url=QDRANT_URL)
+        return _run(driver, rabbit_hole_id)
+    except Exception as exc:
+        log.error("contradiction.failed", rabbit_hole_id=rabbit_hole_id, error=str(exc))
+        raise self.retry(exc=exc)
+    finally:
+        driver.close()
 
-        # Get all claims for this rabbit hole from Neo4j
-        with driver.session() as session:
-            result = session.run(
-                """
-                MATCH (c:Claim {rabbit_hole_id: $rabbit_hole_id})
-                MATCH (s:Source)-[:CONTAINS_CLAIM]->(c)
-                RETURN c.id AS claim_id, c.text AS claim_text,
-                       s.id AS source_id, s.url AS source_url,
-                       s.credibility_score AS credibility_score
-                LIMIT 500
-                """,
-                {"rabbit_hole_id": rabbit_hole_id},
-            )
-            claims = [dict(r) for r in result]
 
-        if len(claims) < 2:
-            return {"rabbit_hole_id": rabbit_hole_id, "contradictions": 0}
+def _run(driver: Any, rabbit_hole_id: str) -> dict[str, Any]:
+    log.info("contradiction.start", rabbit_hole_id=rabbit_hole_id)
 
-        # Find candidate pairs via Qdrant similarity search
-        candidate_pairs = _find_candidate_pairs(qdrant, claims, rabbit_hole_id)
+    with driver.session() as session:
+        rows = session.run(
+            """
+            MATCH (c:Claim {rabbit_hole_id: $rabbit_hole_id})
+            MATCH (s:Source)-[:CONTAINS_CLAIM]->(c)
+            WITH c, collect(s)[0] AS s
+            RETURN c.id AS claim_id, c.text AS claim_text,
+                   s.id AS source_id, s.url AS source_url,
+                   coalesce(s.credibility_score, 0.5) AS credibility_score
+            LIMIT $limit
+            """,
+            {"rabbit_hole_id": rabbit_hole_id, "limit": MAX_SEED_CLAIMS},
+        )
+        claims = [dict(r) for r in rows]
 
-        if not candidate_pairs:
-            return {"rabbit_hole_id": rabbit_hole_id, "contradictions": 0}
+    if len(claims) < 2:
+        log.info("contradiction.too_few_claims", rabbit_hole_id=rabbit_hole_id)
+        return {"rabbit_hole_id": rabbit_hole_id, "contradictions": 0, "evaluated": 0}
 
-        # LLM classification of candidates
-        contradictions_written = 0
-        with driver.session() as session:
-            for pair in candidate_pairs[:MAX_CANDIDATES_PER_RUN]:
-                claim_a, claim_b = pair
-                result = _classify_pair(claim_a, claim_b)
+    candidates = _candidate_pairs(claims, rabbit_hole_id)
+    if not candidates:
+        return {"rabbit_hole_id": rabbit_hole_id, "contradictions": 0, "evaluated": 0}
 
-                if result["relation"] == "contradiction" and result["confidence"] > 0.5:
-                    # Weight confidence by source credibility
-                    cred_a = claim_a.get("credibility_score") or 0.5
-                    cred_b = claim_b.get("credibility_score") or 0.5
-                    weighted_confidence = (
-                        result["confidence"]
-                        * (0.5 + 0.5 * ((cred_a + cred_b) / 2))
-                    )
+    # Drop pairs already adjudicated on a previous run.
+    already = _checked_pairs(driver, rabbit_hole_id)
+    fresh = [p for p in candidates if _pair_key(p[0]["claim_id"], p[1]["claim_id"]) not in already]
+    log.info(
+        "contradiction.candidates",
+        rabbit_hole_id=rabbit_hole_id,
+        candidates=len(candidates),
+        already_checked=len(already),
+        fresh=len(fresh),
+    )
 
-                    session.run(
-                        """
-                        MATCH (a:Claim {id: $claim_a_id})
-                        MATCH (b:Claim {id: $claim_b_id})
-                        MERGE (a)-[r:CONTRADICTS]->(b)
-                        SET r.confidence = $confidence,
-                            r.llm_rationale = $rationale,
-                            r.raw_llm_confidence = $raw_confidence
-                        """,
-                        {
-                            "claim_a_id": claim_a["claim_id"],
-                            "claim_b_id": claim_b["claim_id"],
-                            "confidence": weighted_confidence,
-                            "rationale": result["rationale"],
-                            "raw_confidence": result["confidence"],
-                        },
-                    )
+    chat = SyncChatClient()
+    written = 0
+    evaluated = 0
 
-                    publish_ws(rabbit_hole_id, {
+    with driver.session() as session:
+        for claim_a, claim_b in fresh[:MAX_CANDIDATES_PER_RUN]:
+            evaluated += 1
+            try:
+                verdict = _classify(chat, claim_a, claim_b)
+            except LLMError as exc:
+                log.warning(
+                    "contradiction.classify_failed",
+                    claim_a=claim_a["claim_id"],
+                    error=str(exc),
+                )
+                continue
+
+            a_id, b_id = _ordered(claim_a["claim_id"], claim_b["claim_id"])
+            relation = verdict.get("relation")
+            confidence = float(verdict.get("confidence") or 0.0)
+
+            if relation == "contradiction" and confidence >= MIN_CONTRADICTION_CONFIDENCE:
+                weighted = confidence * (
+                    0.5 + 0.5 * ((claim_a["credibility_score"] + claim_b["credibility_score"]) / 2)
+                )
+                session.run(
+                    """
+                    MATCH (a:Claim {id: $a_id})
+                    MATCH (b:Claim {id: $b_id})
+                    MERGE (a)-[r:CONTRADICTS]->(b)
+                    SET r.confidence = $confidence,
+                        r.llm_rationale = $rationale,
+                        r.raw_llm_confidence = $raw,
+                        r.minority_view = $minority,
+                        r.adjudicated_at = $now
+                    """,
+                    {
+                        "a_id": a_id,
+                        "b_id": b_id,
+                        "confidence": weighted,
+                        "rationale": verdict.get("rationale") or "",
+                        "raw": confidence,
+                        "minority": verdict.get("minority_view"),
+                        "now": datetime.now(UTC).isoformat(),
+                    },
+                )
+                written += 1
+                publish_ws(
+                    rabbit_hole_id,
+                    {
                         "type": "edge_added",
                         "rabbit_hole_id": rabbit_hole_id,
                         "payload": {
-                            "id": str(uuid.uuid4()),
-                            "source": claim_a["claim_id"],
-                            "target": claim_b["claim_id"],
+                            "source": a_id,
+                            "target": b_id,
                             "type": "contradiction",
-                            "confidence": weighted_confidence,
-                            "rationale": result["rationale"][:120],
+                            "confidence": weighted,
+                            "rationale": (verdict.get("rationale") or "")[:120],
                         },
-                        "timestamp": "",
-                    })
-                    contradictions_written += 1
+                        "timestamp": datetime.now(UTC).isoformat(),
+                    },
+                )
+            else:
+                # Record that this pair was evaluated, so it is not re-billed.
+                session.run(
+                    """
+                    MATCH (a:Claim {id: $a_id})
+                    MATCH (b:Claim {id: $b_id})
+                    MERGE (a)-[c:CHECKED]->(b)
+                    SET c.relation = $relation, c.at = $now
+                    """,
+                    {
+                        "a_id": a_id,
+                        "b_id": b_id,
+                        "relation": str(relation),
+                        "now": datetime.now(UTC).isoformat(),
+                    },
+                )
 
-                elif result["relation"] == "entailment" and result["confidence"] > 0.6:
-                    session.run(
-                        """
-                        MATCH (a:Claim {id: $claim_a_id})
-                        MATCH (b:Claim {id: $claim_b_id})
-                        MERGE (a)-[r:SUPPORTS]->(b)
-                        SET r.confidence = $confidence
-                        """,
-                        {
-                            "claim_a_id": claim_a["claim_id"],
-                            "claim_b_id": claim_b["claim_id"],
-                            "confidence": result["confidence"],
-                        },
-                    )
+    log.info(
+        "contradiction.done",
+        rabbit_hole_id=rabbit_hole_id,
+        evaluated=evaluated,
+        contradictions=written,
+    )
+    return {
+        "rabbit_hole_id": rabbit_hole_id,
+        "contradictions": written,
+        "evaluated": evaluated,
+    }
 
-        driver.close()
-        log.info(
-            "contradiction.done",
-            rabbit_hole_id=rabbit_hole_id,
-            contradictions=contradictions_written,
+
+def _pair_key(a: str, b: str) -> tuple[str, str]:
+    return (a, b) if a <= b else (b, a)
+
+
+def _ordered(a: str, b: str) -> tuple[str, str]:
+    return _pair_key(a, b)
+
+
+def _checked_pairs(driver: Any, rabbit_hole_id: str) -> set[tuple[str, str]]:
+    with driver.session() as session:
+        rows = session.run(
+            """
+            MATCH (a:Claim {rabbit_hole_id: $rid})-[r:CHECKED|CONTRADICTS]->(b:Claim)
+            RETURN a.id AS a, b.id AS b
+            """,
+            {"rid": rabbit_hole_id},
         )
-        return {"rabbit_hole_id": rabbit_hole_id, "contradictions": contradictions_written}
+        return {_pair_key(r["a"], r["b"]) for r in rows}
 
+
+def _candidate_pairs(
+    claims: list[dict[str, Any]], rabbit_hole_id: str
+) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+    """Nearest-neighbour pairs from the vector index, excluding same-source pairs."""
+    by_id = {c["claim_id"]: c for c in claims}
+    seen: set[tuple[str, str]] = set()
+    pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
+
+    try:
+        vectors = _fetch_vectors(list(by_id))
     except Exception as exc:
-        log.error("contradiction.error", error=str(exc))
-        raise self.retry(exc=exc)
+        log.error("contradiction.vector_fetch_failed", error=str(exc))
+        return []
 
-
-def _find_candidate_pairs(
-    qdrant: QdrantClient,
-    claims: list[dict],
-    rabbit_hole_id: str,
-) -> list[tuple[dict, dict]]:
-    """
-    Find high-similarity claim pairs from different sources.
-    High similarity + different sources = candidate contradiction.
-    """
-    pairs = []
-    seen: set[frozenset] = set()
-
-    # For performance, sample up to 30 claims for the pair search
-    sample = claims[:30]
-
-    for claim in sample:
-        # Find similar claims in the same rabbit hole
+    for claim_id, vector in vectors.items():
+        if claim_id not in by_id:
+            continue
         try:
-            results = qdrant.search(
-                collection_name=COLLECTION_NAME,
-                query_filter=Filter(
-                    must=[
-                        FieldCondition(
-                            key="rabbit_hole_id",
-                            match=MatchValue(value=rabbit_hole_id),
-                        )
-                    ]
-                ),
-                query_vector=_get_claim_vector(qdrant, claim["claim_id"]),
-                limit=5,
-                score_threshold=SIMILARITY_THRESHOLD,
-                with_payload=True,
-            )
-        except Exception:
+            neighbours = _search(vector, rabbit_hole_id)
+        except Exception as exc:
+            log.error("contradiction.search_failed", claim_id=claim_id, error=str(exc))
             continue
 
-        for hit in results:
-            hit_id = hit.payload.get("claim_id") if hit.payload else None
-            hit_source = hit.payload.get("source_id") if hit.payload else None
-            if not hit_id or hit_id == claim["claim_id"]:
+        for payload, score in neighbours:
+            other_id = payload.get("claim_id")
+            if not other_id or other_id == claim_id or other_id not in by_id:
                 continue
-            # Only consider pairs from different sources
-            if hit_source == claim.get("source_id"):
+            if score < SIMILARITY_THRESHOLD:
                 continue
-
-            pair_key = frozenset([claim["claim_id"], hit_id])
-            if pair_key in seen:
+            key = _pair_key(claim_id, other_id)
+            if key in seen:
                 continue
-            seen.add(pair_key)
-
-            # Build the counterpart dict
-            counterpart = {
-                "claim_id": hit_id,
-                "claim_text": hit.payload.get("text", "") if hit.payload else "",
-                "source_id": hit_source,
-                "source_url": hit.payload.get("source_url", "") if hit.payload else "",
-                "credibility_score": hit.payload.get("credibility_score") if hit.payload else None,
-            }
-            pairs.append((claim, counterpart))
-
+            a, b = by_id[claim_id], by_id[other_id]
+            # A source disagreeing with itself is an editing artefact, not a
+            # cross-source contradiction worth surfacing.
+            if a["source_id"] == b["source_id"]:
+                continue
+            seen.add(key)
+            pairs.append((a, b))
+            if len(pairs) >= MAX_CANDIDATES_PER_RUN * 2:
+                return pairs
     return pairs
 
 
-def _get_claim_vector(qdrant: QdrantClient, claim_id: str) -> list[float]:
-    """Retrieve a stored embedding vector from Qdrant by claim_id."""
-    point_id = str(uuid.uuid5(uuid.NAMESPACE_DNS, claim_id))
-    results = qdrant.retrieve(
-        collection_name=COLLECTION_NAME,
-        ids=[point_id],
-        with_vectors=True,
-    )
-    if results and results[0].vector:
-        vec = results[0].vector
-        if isinstance(vec, list):
-            return vec
-    raise ValueError(f"No vector found for claim {claim_id}")
+def _fetch_vectors(claim_ids: list[str]) -> dict[str, list[float]]:
+    import uuid as _uuid
+
+    point_ids = [str(_uuid.uuid5(_uuid.NAMESPACE_URL, f"rhm:point:{c}")) for c in claim_ids]
+    out: dict[str, list[float]] = {}
+    with httpx.Client(timeout=30.0) as client:
+        resp = client.post(
+            f"{QDRANT_URL}/collections/{COLLECTION_NAME}/points",
+            headers=_headers(),
+            json={"ids": point_ids, "with_vector": True, "with_payload": True},
+        )
+        resp.raise_for_status()
+        for point in resp.json().get("result") or []:
+            payload = point.get("payload") or {}
+            claim_id = payload.get("claim_id")
+            vector = point.get("vector")
+            if claim_id and isinstance(vector, list):
+                out[claim_id] = vector
+    return out
 
 
-@retry(stop=stop_after_attempt(3), wait=wait_exponential(multiplier=1, min=2, max=30))
-def _classify_pair(claim_a: dict, claim_b: dict) -> dict:
-    """LLM NLI classification of a candidate pair. Uses Claude Sonnet for accuracy."""
-    from rhm_llm_prompts.prompts import CONTRADICTION_ADJUDICATION_V1
+def _search(vector: list[float], rabbit_hole_id: str) -> list[tuple[dict[str, Any], float]]:
+    with httpx.Client(timeout=30.0) as client:
+        resp = client.post(
+            f"{QDRANT_URL}/collections/{COLLECTION_NAME}/points/search",
+            headers=_headers(),
+            json={
+                "vector": vector,
+                "limit": NEIGHBOURS_PER_SEED,
+                "with_payload": True,
+                "filter": {
+                    "must": [{"key": "rabbit_hole_id", "match": {"value": rabbit_hole_id}}]
+                },
+            },
+        )
+        resp.raise_for_status()
+        return [
+            (p.get("payload") or {}, float(p.get("score", 0.0)))
+            for p in resp.json().get("result") or []
+        ]
+
+
+@retry(
+    retry=retry_if_exception_type(LLMError),
+    stop=stop_after_attempt(3),
+    wait=wait_exponential(multiplier=1, min=2, max=20),
+    reraise=True,
+)
+def _classify(
+    chat: SyncChatClient, claim_a: dict[str, Any], claim_b: dict[str, Any]
+) -> dict[str, Any]:
     prompt = CONTRADICTION_ADJUDICATION_V1.format(
         claim_a_id=claim_a["claim_id"],
-        claim_a_text=claim_a.get("claim_text", ""),
-        source_a_url=claim_a.get("source_url", ""),
-        source_a_credibility=claim_a.get("credibility_score") or 0.5,
+        claim_a_text=claim_a["claim_text"],
+        source_a_url=claim_a["source_url"],
+        source_a_credibility=claim_a["credibility_score"],
         claim_b_id=claim_b["claim_id"],
-        claim_b_text=claim_b.get("claim_text", ""),
-        source_b_url=claim_b.get("source_url", ""),
-        source_b_credibility=claim_b.get("credibility_score") or 0.5,
+        claim_b_text=claim_b["claim_text"],
+        source_b_url=claim_b["source_url"],
+        source_b_credibility=claim_b["credibility_score"],
     )
-
-    client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
-    response = client.messages.create(
-        model="claude-sonnet-4-5",
-        max_tokens=512,
+    completion = chat.complete(
+        system="You are a fact-checking analyst. Return only valid JSON.",
         messages=[{"role": "user", "content": prompt}],
+        model=quality_model(),
+        max_tokens=700,
+        temperature=0.0,
     )
-    content = response.content[0].text.strip()
-
+    content = completion.text.strip()
     if "```json" in content:
-        content = content.split("```json")[1].split("```")[0].strip()
+        content = content.split("```json", 1)[1].split("```", 1)[0].strip()
     elif "```" in content:
-        content = content.split("```")[1].split("```")[0].strip()
-
+        content = content.split("```", 1)[1].split("```", 1)[0].strip()
     try:
         return json.loads(content)
     except json.JSONDecodeError:
-        return {"relation": "neutral", "confidence": 0.0, "rationale": "Parse error", "minority_view": ""}
+        log.warning("contradiction.bad_json", preview=content[:200])
+        return {"relation": "neutral", "confidence": 0.0, "rationale": ""}

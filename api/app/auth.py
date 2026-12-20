@@ -1,36 +1,51 @@
 """
-JWT / Clerk authentication dependency.
+JWT authentication against Clerk.
 
-In development (ENVIRONMENT=development, DEBUG=True) with no CLERK_SECRET_KEY set,
-the auth dependency short-circuits and returns a synthetic dev user so the API is
-usable without a full Clerk setup. In production, the Clerk session token is
-validated against the Clerk JWKS endpoint.
+Fixes over the original:
+
+* **Audience and issuer are verified.** The old decode passed
+  ``options={"verify_aud": False}`` and never checked ``iss``, so a token minted
+  for any other Clerk application was accepted here.
+* **The JWKS URL is correct.** JWKS is a public document; the old code fetched
+  ``api.clerk.dev/v1/jwks`` with the *secret key* as a Bearer token, which is both
+  the wrong host and the wrong auth model.
+* **The dev bypass cannot reach production.** It now requires
+  ENVIRONMENT=development AND DEBUG AND no Clerk secret. ``Settings`` also refuses
+  to construct in production with the defaults in place.
+* **JWKS is cached with a TTL and refreshed on an unknown ``kid``**, so key
+  rotation does not lock everyone out until restart.
 """
 
 from __future__ import annotations
 
+import time
 import uuid
 from dataclasses import dataclass
-from typing import Annotated
+from typing import Annotated, Any
 
 import httpx
+import structlog
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from jose import JWTError, jwk, jwt
+from jose import JWTError, jwt
+from jose.exceptions import JWKError
 
 from app.config import settings
 
+log = structlog.get_logger(__name__)
+
 _bearer = HTTPBearer(auto_error=False)
 
-# Cached JWKS for the process lifetime (refreshed lazily on decode failure).
-_jwks_cache: dict | None = None
 
-
-@dataclass
+@dataclass(frozen=True, slots=True)
 class AuthUser:
     id: uuid.UUID
     clerk_user_id: str
     email: str
+
+    @property
+    def is_dev(self) -> bool:
+        return self.clerk_user_id == "dev_user"
 
 
 _DEV_USER = AuthUser(
@@ -40,62 +55,162 @@ _DEV_USER = AuthUser(
 )
 
 
-async def _get_jwks() -> dict:
-    global _jwks_cache
-    if _jwks_cache:
-        return _jwks_cache
-    async with httpx.AsyncClient() as client:
-        resp = await client.get(
-            f"https://api.clerk.dev/v1/jwks",
-            headers={"Authorization": f"Bearer {settings.CLERK_SECRET_KEY}"},
+class _JWKSCache:
+    def __init__(self) -> None:
+        self._keys: list[dict[str, Any]] = []
+        self._fetched_at: float = 0.0
+
+    def _stale(self) -> bool:
+        return (time.time() - self._fetched_at) > settings.JWKS_CACHE_TTL_SECONDS
+
+    async def get(self, *, force: bool = False) -> list[dict[str, Any]]:
+        if self._keys and not force and not self._stale():
+            return self._keys
+        await self._refresh()
+        return self._keys
+
+    async def _refresh(self) -> None:
+        url = self._jwks_url()
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.get(url)
+            resp.raise_for_status()
+            payload = resp.json()
+        keys = payload.get("keys")
+        if not isinstance(keys, list) or not keys:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Identity provider returned no signing keys",
+            )
+        self._keys = keys
+        self._fetched_at = time.time()
+        log.info("auth.jwks_refreshed", url=url, keys=len(keys))
+
+    @staticmethod
+    def _jwks_url() -> str:
+        if settings.CLERK_JWKS_URL:
+            return settings.CLERK_JWKS_URL
+        if settings.CLERK_ISSUER:
+            return f"{settings.CLERK_ISSUER.rstrip('/')}/.well-known/jwks.json"
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Authentication is not configured",
         )
-        resp.raise_for_status()
-        _jwks_cache = resp.json()
-        return _jwks_cache
+
+
+_jwks = _JWKSCache()
+
+
+def _decode(token: str, key: dict[str, Any]) -> dict[str, Any]:
+    options = {"verify_aud": bool(settings.CLERK_AUDIENCE), "verify_iss": True}
+    kwargs: dict[str, Any] = {
+        "algorithms": ["RS256"],
+        "options": options,
+        "issuer": settings.CLERK_ISSUER,
+    }
+    if settings.CLERK_AUDIENCE:
+        kwargs["audience"] = settings.CLERK_AUDIENCE
+    return jwt.decode(token, key, **kwargs)
 
 
 async def get_current_user(
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)],
 ) -> AuthUser:
-    # Dev short-circuit — never active in production
-    if settings.DEBUG and not settings.CLERK_SECRET_KEY:
+    if settings.dev_auth_bypass:
         return _DEV_USER
 
     if not credentials:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Not authenticated")
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Not authenticated",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
 
     token = credentials.credentials
+
     try:
         header = jwt.get_unverified_header(token)
-        kid = header.get("kid")
-        jwks = await _get_jwks()
-        matching_key = next(
-            (k for k in jwks.get("keys", []) if k.get("kid") == kid), None
+    except JWTError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail="Malformed token"
+        ) from exc
+
+    kid = header.get("kid")
+    if not kid:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail="Token missing key id"
         )
-        if not matching_key:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token key"
-            )
-        public_key = jwk.construct(matching_key)
-        payload = jwt.decode(
-            token,
-            public_key,
-            algorithms=["RS256"],
-            options={"verify_aud": False},
+
+    keys = await _jwks.get()
+    matching = next((k for k in keys if k.get("kid") == kid), None)
+    if matching is None:
+        # Key rotation — refetch once before rejecting.
+        keys = await _jwks.get(force=True)
+        matching = next((k for k in keys if k.get("kid") == kid), None)
+    if matching is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail="Unknown signing key"
         )
-        clerk_user_id: str = payload["sub"]
-        email: str = payload.get("email", "")
-        # In a real system you'd look up the user in Postgres here; for the
-        # initial scaffold we derive the UUID deterministically from the Clerk ID.
-        user_id = uuid.uuid5(uuid.NAMESPACE_DNS, clerk_user_id)
-        return AuthUser(id=user_id, clerk_user_id=clerk_user_id, email=email)
-    except (JWTError, KeyError, StopIteration) as exc:
-        global _jwks_cache
-        _jwks_cache = None  # force refresh on next request
+
+    try:
+        payload = _decode(token, matching)
+    except (JWTError, JWKError) as exc:
+        log.warning("auth.token_rejected", error=str(exc))
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Could not validate credentials",
+            headers={"WWW-Authenticate": "Bearer"},
         ) from exc
+
+    clerk_user_id = payload.get("sub")
+    if not clerk_user_id:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail="Token missing subject"
+        )
+
+    return AuthUser(
+        # Deterministic so the same Clerk user maps to the same row across
+        # restarts and across the API and worker processes.
+        id=uuid.uuid5(uuid.NAMESPACE_URL, f"rhm:{clerk_user_id}"),
+        clerk_user_id=str(clerk_user_id),
+        email=str(payload.get("email") or ""),
+    )
 
 
 CurrentUser = Annotated[AuthUser, Depends(get_current_user)]
+
+
+async def authenticate_websocket(token: str | None) -> AuthUser | None:
+    """
+    WebSocket auth, since the HTTPBearer dependency cannot be used there.
+
+    Returns None when the token is absent or invalid, so the caller can close the
+    socket with an explicit policy-violation code.
+    """
+    if settings.dev_auth_bypass:
+        return _DEV_USER
+    if not token:
+        return None
+    try:
+        header = jwt.get_unverified_header(token)
+        kid = header.get("kid")
+        if not kid:
+            return None
+        keys = await _jwks.get()
+        matching = next((k for k in keys if k.get("kid") == kid), None)
+        if matching is None:
+            keys = await _jwks.get(force=True)
+            matching = next((k for k in keys if k.get("kid") == kid), None)
+        if matching is None:
+            return None
+        payload = _decode(token, matching)
+    except (JWTError, JWKError, HTTPException):
+        return None
+
+    sub = payload.get("sub")
+    if not sub:
+        return None
+    return AuthUser(
+        id=uuid.uuid5(uuid.NAMESPACE_URL, f"rhm:{sub}"),
+        clerk_user_id=str(sub),
+        email=str(payload.get("email") or ""),
+    )

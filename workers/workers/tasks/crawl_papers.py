@@ -10,15 +10,14 @@ from __future__ import annotations
 
 import os
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime
 
 import arxiv
-import httpx
 import structlog
 
 from workers.celery_app import app
-from workers.utils.pubsub import publish_ws
 from workers.utils.db import insert_source
+from workers.utils.pubsub import publish_ws
 
 log = structlog.get_logger(__name__)
 
@@ -56,7 +55,9 @@ def crawl_papers_task(
                 f"Abstract:\n{paper.summary}"
             )
             url = str(paper.entry_id)
-            source_id = str(uuid.uuid4())
+            source_id = str(
+                uuid.uuid5(uuid.NAMESPACE_URL, f"rhm:source:{rabbit_hole_id}:{url}")
+            )
             insert_source({
                 "id": source_id,
                 "rabbit_hole_id": rabbit_hole_id,
@@ -72,7 +73,7 @@ def crawl_papers_task(
                 "type": "node_added",
                 "rabbit_hole_id": rabbit_hole_id,
                 "payload": {"id": source_id, "type": "sourceNode", "label": paper.title, "url": url, "source_type": "paper"},
-                "timestamp": datetime.utcnow().isoformat(),
+                "timestamp": datetime.now(UTC).isoformat(),
             })
 
             extraction_task.apply_async(
