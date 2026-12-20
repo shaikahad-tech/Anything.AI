@@ -130,9 +130,7 @@ class QdrantSyncStore:
                 params={"wait": "true"},
                 json={
                     "filter": {
-                        "must": [
-                            {"key": "rabbit_hole_id", "match": {"value": rabbit_hole_id}}
-                        ]
+                        "must": [{"key": "rabbit_hole_id", "match": {"value": rabbit_hole_id}}]
                     }
                 },
             )

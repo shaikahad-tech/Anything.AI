@@ -1,0 +1,364 @@
+# Rabbit Hole Mapper — production override.
+#
+# Layer it on the development stack; never run this file alone:
+#
+#   cd infra/docker
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
+#
+# What this file is allowed to do, by design:
+#   * ONLY override keys that change for production. Every service below is
+#     already defined in docker-compose.yml — this file adds no duplicate
+#     service definitions, only the deltas, so there is exactly one place to
+#     read the ports, volumes and healthchecks of each service.
+#   * Add two services that do not exist in dev: prometheus and grafana.
+#
+# Secrets: every value that matters is written as ${VAR:?message}. Compose
+# refuses to start and prints the message if the variable is unset, so a
+# production run can never silently fall back to the development defaults
+# (rhm/rhm, minioadmin, rabbitholepass) that docker-compose.yml uses. Put the
+# real values in the repo-root .env (which is git-ignored and .dockerignore'd)
+# or export them in the deploying shell.
+#
+#   POSTGRES_PASSWORD, NEO4J_PASSWORD, S3_ACCESS_KEY, S3_SECRET_KEY,
+#   SECRET_KEY, CLERK_SECRET_KEY, CLERK_ISSUER, CORS_ORIGINS,
+#   GRAFANA_ADMIN_PASSWORD   → all required
+#
+# Note on published ports: docker-compose.yml binds every datastore to
+# 127.0.0.1, so nothing is reachable from outside the host even in production.
+# That is deliberate — the API and web containers reach them over the compose
+# network. If you want the ports gone entirely (e.g. on a shared host), add
+# `ports: !reset []` to the service below with Compose >= 2.24; `!reset` is not
+# used here so this file stays loadable by older Compose releases.
+
+x-logging: &default-logging
+  # json-file with rotation. Without max-size a long-lived container fills the
+  # disk with its own logs, and on this stack that disk also holds Neo4j,
+  # Postgres and Prometheus data.
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+x-prod-env: &prod-env
+  ENVIRONMENT: production
+  DEBUG: "false"
+  # api/app/config.py refuses to start if DEBUG is true, SECRET_KEY still starts
+  # with "dev-secret-key", CLERK_SECRET_KEY/CLERK_ISSUER are empty, or CORS has
+  # a wildcard. These four make that validator pass on purpose, never by
+  # accident.
+  SECRET_KEY: ${SECRET_KEY:?SECRET_KEY must be set to a long random string in production}
+  CLERK_SECRET_KEY: ${CLERK_SECRET_KEY:?CLERK_SECRET_KEY is required in production}
+  CLERK_ISSUER: ${CLERK_ISSUER:?CLERK_ISSUER is required in production (JWT issuer check)}
+  CORS_ORIGINS: ${CORS_ORIGINS:?CORS_ORIGINS must list your real frontend origins, never "*"}
+
+services:
+  # ─── Datastores ────────────────────────────────────────────────────────────
+
+  postgres:
+    restart: always
+    logging: *default-logging
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?POSTGRES_USER must be set}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set}
+      POSTGRES_DB: ${POSTGRES_DB:?POSTGRES_DB must be set}
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1G
+        reservations:
+          cpus: "0.25"
+          memory: 256M
+
+  neo4j:
+    restart: always
+    logging: *default-logging
+    environment:
+      NEO4J_AUTH: neo4j/${NEO4J_PASSWORD:?NEO4J_PASSWORD must be set}
+      # Expose Neo4j's own Prometheus endpoint so the `neo4j` scrape job in
+      # infra/prometheus/prometheus.yml (and the Neo4jDown alert) has data.
+      # Env var names are Neo4j 5's `server.metrics.prometheus.*` with dots
+      # replaced by underscores and the `NEO4J_` prefix.
+      NEO4J_server_metrics_prometheus_enabled: "true"
+      NEO4J_server_metrics_prometheus_endpoint: "0.0.0.0:2004"
+    deploy:
+      resources:
+        limits:
+          # Heap (1G) + page cache (512m) + JVM/off-heap overhead. Below ~2G the
+          # container OOM-kills mid-query rather than degrading.
+          cpus: "2.0"
+          memory: 2560M
+        reservations:
+          cpus: "0.5"
+          memory: 1G
+
+  redis:
+    restart: always
+    logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 512M
+        reservations:
+          cpus: "0.1"
+          memory: 128M
+
+  qdrant:
+    restart: always
+    logging: *default-logging
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1G
+        reservations:
+          cpus: "0.25"
+          memory: 256M
+
+  minio:
+    restart: always
+    logging: *default-logging
+    environment:
+      MINIO_ROOT_USER: ${S3_ACCESS_KEY:?S3_ACCESS_KEY must be set}
+      MINIO_ROOT_PASSWORD: ${S3_SECRET_KEY:?S3_SECRET_KEY must be set}
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1G
+        reservations:
+          cpus: "0.1"
+          memory: 128M
+
+  minio-init:
+    logging: *default-logging
+    # The base entrypoint interpolates ${S3_ACCESS_KEY}/${S3_SECRET_KEY} itself.
+    # No override is needed: the minio service above already makes both
+    # variables mandatory, so Compose fails before minio-init can run with the
+    # minioadmin default.
+
+  # ─── Application ───────────────────────────────────────────────────────────
+
+  api:
+    restart: always
+    logging: *default-logging
+    environment:
+      <<: *prod-env
+      # Rebuilt here so the dev password default in docker-compose.yml can never
+      # be used: this URL is constructed from the required variable.
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:?}:${POSTGRES_PASSWORD:?}@postgres:5432/${POSTGRES_DB:?}
+      SYNC_DATABASE_URL: postgresql://${POSTGRES_USER:?}:${POSTGRES_PASSWORD:?}@postgres:5432/${POSTGRES_DB:?}
+      NEO4J_URI: bolt://neo4j:7687
+      NEO4J_PASSWORD: ${NEO4J_PASSWORD:?NEO4J_PASSWORD must be set}
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/1
+      CELERY_RESULT_BACKEND: redis://redis:6379/2
+      QDRANT_URL: http://qdrant:6333
+      S3_ENDPOINT: http://minio:9000
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:?S3_ACCESS_KEY must be set}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:?S3_SECRET_KEY must be set}
+      # Leave at 1 unless you have wired prometheus_client multiprocess mode
+      # (PROMETHEUS_MULTIPROC_DIR + MultiProcessCollector). With N uvicorn
+      # workers each process keeps its own registry and a scrape lands on
+      # whichever worker answers, so counters look erratic. To take more load,
+      # run several API replicas behind a proxy and scrape each — not workers.
+      API_WORKERS: ${API_WORKERS:-1}
+    # Replaces the dev command entirely: no --reload, and exec so uvicorn is PID 1
+    # and receives SIGTERM directly (docker stop then drains in ~10s instead of
+    # waiting out the 10s grace period and SIGKILLing in-flight requests).
+    command: >
+      sh -c "alembic upgrade head &&
+             exec uvicorn app.main:app
+               --host 0.0.0.0 --port 8000
+               --workers $${API_WORKERS:-1}
+               --proxy-headers --forwarded-allow-ips='*'
+               --timeout-keep-alive 30"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8000/health >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 40s
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 1G
+        reservations:
+          cpus: "0.25"
+          memory: 512M
+
+  worker-crawler:
+    restart: always
+    logging: *default-logging
+    environment:
+      <<: *prod-env
+      SYNC_DATABASE_URL: postgresql://${POSTGRES_USER:?}:${POSTGRES_PASSWORD:?}@postgres:5432/${POSTGRES_DB:?}
+      NEO4J_URI: bolt://neo4j:7687
+      NEO4J_PASSWORD: ${NEO4J_PASSWORD:?NEO4J_PASSWORD must be set}
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/1
+      CELERY_RESULT_BACKEND: redis://redis:6379/2
+      QDRANT_URL: http://qdrant:6333
+      S3_ENDPOINT: http://minio:9000
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:?S3_ACCESS_KEY must be set}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:?S3_SECRET_KEY must be set}
+    # -O fair: with prefetch_multiplier=1 and long crawls, the default prefetch
+    # order lets one slow task starve the rest of the pool.
+    command: celery -A workers.celery_app worker -Q crawl -c 4 -O fair --loglevel=info --max-tasks-per-child=200
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 1G
+        reservations:
+          cpus: "0.5"
+          memory: 512M
+
+  worker-extraction:
+    restart: always
+    logging: *default-logging
+    environment:
+      <<: *prod-env
+      SYNC_DATABASE_URL: postgresql://${POSTGRES_USER:?}:${POSTGRES_PASSWORD:?}@postgres:5432/${POSTGRES_DB:?}
+      NEO4J_URI: bolt://neo4j:7687
+      NEO4J_PASSWORD: ${NEO4J_PASSWORD:?NEO4J_PASSWORD must be set}
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/1
+      CELERY_RESULT_BACKEND: redis://redis:6379/2
+      QDRANT_URL: http://qdrant:6333
+      S3_ENDPOINT: http://minio:9000
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:?S3_ACCESS_KEY must be set}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:?S3_SECRET_KEY must be set}
+    command: celery -A workers.celery_app worker -Q extraction -c 2 -O fair --loglevel=info --max-tasks-per-child=100
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 1536M
+        reservations:
+          cpus: "0.25"
+          memory: 512M
+
+  worker-contradiction:
+    restart: always
+    logging: *default-logging
+    environment:
+      <<: *prod-env
+      SYNC_DATABASE_URL: postgresql://${POSTGRES_USER:?}:${POSTGRES_PASSWORD:?}@postgres:5432/${POSTGRES_DB:?}
+      NEO4J_URI: bolt://neo4j:7687
+      NEO4J_PASSWORD: ${NEO4J_PASSWORD:?NEO4J_PASSWORD must be set}
+      REDIS_URL: redis://redis:6379/0
+      CELERY_BROKER_URL: redis://redis:6379/1
+      CELERY_RESULT_BACKEND: redis://redis:6379/2
+      QDRANT_URL: http://qdrant:6333
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:?S3_ACCESS_KEY must be set}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:?S3_SECRET_KEY must be set}
+    command: celery -A workers.celery_app worker -Q contradiction -c 2 -O fair --loglevel=info --max-tasks-per-child=100
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 1536M
+        reservations:
+          cpus: "0.25"
+          memory: 512M
+
+  web:
+    restart: always
+    logging: *default-logging
+    environment:
+      # The built bundle is static; this value is baked in at build time, so
+      # changing it here has no effect without a rebuild of web/Dockerfile.
+      VITE_API_BASE: ${PUBLIC_API_URL:?PUBLIC_API_URL must be set (e.g. https://api.example.com)}
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 256M
+        reservations:
+          cpus: "0.1"
+          memory: 64M
+
+  # ─── Observability (new in production) ────────────────────────────────────
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    restart: always
+    logging: *default-logging
+    # No depends_on: Prometheus starts fine before the API and simply reports
+    # up{job="rhm-api"} == 0 until the first successful scrape. Coupling the two
+    # would mean a Prometheus restart cannot happen without the API being up.
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=${PROMETHEUS_RETENTION:-15d}
+      # Lets `curl -X POST localhost:9090/-/reload` pick up a rule change without
+      # restarting the container. Reachable only from the host's loopback.
+      - --web.enable-lifecycle
+      - --web.console.libraries=/usr/share/prometheus/console_libraries
+      - --web.console.templates=/usr/share/prometheus/consoles
+    volumes:
+      # Configs are mounted read-only: Prometheus only ever reads them.
+      - ../prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ../prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus_data:/prometheus
+    ports:
+      # Loopback only. Prometheus has no authentication of its own — do not
+      # publish 9090 on a public interface without a proxy in front.
+      - "127.0.0.1:9090:9090"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:9090/-/healthy >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1G
+        reservations:
+          cpus: "0.1"
+          memory: 256M
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    restart: always
+    logging: *default-logging
+    depends_on:
+      - prometheus
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?GRAFANA_ADMIN_PASSWORD must be set}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_AUTH_BASIC_ENABLED: "true"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_NEWS_NEWS_FEED_ENABLED: "false"
+      # Provisioning is read-only from the container's perspective; the files on
+      # disk are the source of truth (allowUiUpdates: false in dashboards.yml).
+      GF_PATHS_PROVISIONING: /etc/grafana/provisioning
+    volumes:
+      - ../grafana/provisioning:/etc/grafana/provisioning:ro
+      - ../grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+    ports:
+      # 3001, because 3000 is the web container. Loopback only.
+      - "127.0.0.1:3001:3000"
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 512M
+        reservations:
+          cpus: "0.1"
+          memory: 128M
+
+volumes:
+  # Declared here because docker-compose.yml does not know about them; Compose
+  # merges this list with the base file's volumes.
+  prometheus_data:
+  grafana_data:

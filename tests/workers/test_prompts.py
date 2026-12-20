@@ -153,8 +153,8 @@ def test_json_examples_in_templates_are_literal_braces():
     """
     rendered, _ = fill(QUERY_EXPANSION_V1)
     assert '"search_angles"' in rendered
-    assert '{{' not in rendered
-    assert '}}' not in rendered
+    assert "{{" not in rendered
+    assert "}}" not in rendered
 
 
 # ---------------------------------------------------------------------------

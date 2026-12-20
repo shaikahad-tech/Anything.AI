@@ -70,5 +70,12 @@ async def send_task(
     return task_id
 
 
+# The chord-based orchestrator. The legacy `expand_topic_task` fans out with a
+# bare group and has no join point, so nothing could ever signal "all crawls are
+# done" — which is why a rabbit hole never reached a terminal status.
+RUN_PIPELINE = "workers.pipeline.run_pipeline_task"
+
+# Kept for reference and for the entity-expansion path, which the orchestrator
+# does not cover.
 EXPAND_TOPIC = "workers.tasks.expansion.expand_topic_task"
 EXPAND_ENTITY = "workers.tasks.expansion.expand_entity_task"

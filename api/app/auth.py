@@ -167,9 +167,7 @@ async def get_current_user(
 
     kid = header.get("kid")
     if not kid:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED, detail="Token missing key id"
-        )
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Token missing key id")
 
     keys = await _jwks.get()
     matching = next((k for k in keys if k.get("kid") == kid), None)
@@ -178,9 +176,7 @@ async def get_current_user(
         keys = await _jwks.get(force=True)
         matching = next((k for k in keys if k.get("kid") == kid), None)
     if matching is None:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED, detail="Unknown signing key"
-        )
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Unknown signing key")
 
     try:
         payload = _decode(token, matching)

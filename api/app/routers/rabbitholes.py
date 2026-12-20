@@ -114,17 +114,13 @@ async def get_rabbit_hole(
 
 
 @router.get("/rabbitholes/{rabbit_hole_id}/graph", response_model=GraphResponse)
-async def get_graph(
-    rabbit_hole_id: uuid.UUID, user: CurrentUser, db: DBDep
-) -> GraphResponse:
+async def get_graph(rabbit_hole_id: uuid.UUID, user: CurrentUser, db: DBDep) -> GraphResponse:
     rh = await get_owned_rabbit_hole(rabbit_hole_id, user.id, db)
     return await GraphService().get_react_flow_graph(str(rh.id))
 
 
 @router.get("/rabbitholes/{rabbit_hole_id}/timeline", response_model=TimelineResponse)
-async def get_timeline(
-    rabbit_hole_id: uuid.UUID, user: CurrentUser, db: DBDep
-) -> TimelineResponse:
+async def get_timeline(rabbit_hole_id: uuid.UUID, user: CurrentUser, db: DBDep) -> TimelineResponse:
     rh = await get_owned_rabbit_hole(rabbit_hole_id, user.id, db)
     return await GraphService().get_timeline(str(rh.id))
 
@@ -169,18 +165,21 @@ async def expand_node(
     return {"status": "accepted"}
 
 
-@router.delete("/rabbitholes/{rabbit_hole_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_rabbit_hole(
-    rabbit_hole_id: uuid.UUID, user: CurrentUser, db: DBDep
-) -> None:
+@router.delete(
+    "/rabbitholes/{rabbit_hole_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    # Explicit: under `from __future__ import annotations` the `-> None` return
+    # annotation resolves to NoneType, which FastAPI treats as a response model
+    # and then rejects for a 204.
+    response_model=None,
+)
+async def delete_rabbit_hole(rabbit_hole_id: uuid.UUID, user: CurrentUser, db: DBDep) -> None:
     rh = await get_owned_rabbit_hole(rabbit_hole_id, user.id, db)
     rh_id = str(rh.id)
 
     # Purge the graph too. Cascades cover Postgres only.
     try:
-        await run_query(
-            "MATCH (n) WHERE n.rabbit_hole_id = $rid DETACH DELETE n", {"rid": rh_id}
-        )
+        await run_query("MATCH (n) WHERE n.rabbit_hole_id = $rid DETACH DELETE n", {"rid": rh_id})
     except Exception as exc:
         log.warning("rabbit_hole.graph_purge_failed", id=rh_id, error=str(exc))
 
@@ -204,15 +203,11 @@ async def get_owned_rabbit_hole(
     someone else is itself a leak.
     """
     result = await db.execute(
-        select(RabbitHole).where(
-            RabbitHole.id == rabbit_hole_id, RabbitHole.user_id == user_id
-        )
+        select(RabbitHole).where(RabbitHole.id == rabbit_hole_id, RabbitHole.user_id == user_id)
     )
     rh = result.scalar_one_or_none()
     if rh is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Rabbit hole not found"
-        )
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Rabbit hole not found")
     return rh
 
 

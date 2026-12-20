@@ -55,7 +55,10 @@ def test_locate_span_adds_the_chunk_offset():
     chunk = "second chunk text with a quote inside it"
     found = _locate_span(chunk, "a quote inside", 2000)
 
-    assert found == (2000 + chunk.index("a quote inside"), 2000 + chunk.index("a quote inside") + len("a quote inside"))
+    assert found == (
+        2000 + chunk.index("a quote inside"),
+        2000 + chunk.index("a quote inside") + len("a quote inside"),
+    )
 
 
 def test_locate_span_finds_a_whitespace_normalised_span():
@@ -209,7 +212,7 @@ def test_chunk_text_slices_match_their_offsets():
     Guards the chunk/offset contract: every returned offset must index the
     original text and reproduce the chunk exactly, or span provenance is wrong.
     """
-    text = ("Sentence number %d about the merger and the regulator. " * 60)
+    text = "Sentence number %d about the merger and the regulator. " * 60
     for chunk, offset in _chunk_text(text):
         assert text[offset : offset + len(chunk)] == chunk
 
@@ -261,7 +264,7 @@ def test_chunk_text_prefers_a_sentence_boundary():
     Guards claims being cut mid-sentence: where a boundary is available in the
     back half of the window, the chunk must end on it.
     """
-    text = ("A sentence of reasonable length. " * 200)
+    text = "A sentence of reasonable length. " * 200
     first_chunk, _ = _chunk_text(text)[0]
 
     assert first_chunk.endswith(".")
@@ -361,4 +364,7 @@ def test_entities_for_label_skips_malformed_entries():
     assert result[0]["id"] == "c1"
     assert [e["name"] for e in result[0]["entities"]] == ["Ada"]
     # Entity ids are deterministic, so a retried task merges instead of duplicating.
-    assert result[0]["entities"][0]["id"] == _entities_for_label(claims, "Person")[0]["entities"][0]["id"]
+    assert (
+        result[0]["entities"][0]["id"]
+        == _entities_for_label(claims, "Person")[0]["entities"][0]["id"]
+    )

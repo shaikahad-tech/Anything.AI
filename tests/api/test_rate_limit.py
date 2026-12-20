@@ -223,6 +223,7 @@ async def test_limiter_fails_open_when_redis_is_unavailable(monkeypatch, frozen_
     Guards the original 500-storm: a Redis outage must not take the API down.
     The limiter logs and lets the request through.
     """
+
     def get_redis():
         raise failure
 
@@ -238,6 +239,7 @@ async def test_limiter_fails_open_when_the_pipeline_raises(monkeypatch, frozen_c
     Guards a partially broken connection: the client builds fine but the
     pipeline command fails. Still fail open.
     """
+
     class BrokenRedis:
         def pipeline(self):
             raise ConnectionError("connection lost")
@@ -253,7 +255,12 @@ async def test_shared_limiters_are_wired_to_settings():
     Guards against the limiter being defined but never configured: the exported
     limiters must carry the configured per-hour budgets.
     """
-    assert rate_limit_mod.create_limiter.max_requests == rate_limit_mod.settings.RATE_LIMIT_CREATE_PER_HOUR
-    assert rate_limit_mod.llm_limiter.max_requests == rate_limit_mod.settings.RATE_LIMIT_LLM_PER_HOUR
+    assert (
+        rate_limit_mod.create_limiter.max_requests
+        == rate_limit_mod.settings.RATE_LIMIT_CREATE_PER_HOUR
+    )
+    assert (
+        rate_limit_mod.llm_limiter.max_requests == rate_limit_mod.settings.RATE_LIMIT_LLM_PER_HOUR
+    )
     assert rate_limit_mod.create_limiter.window_seconds == 3600
     assert rate_limit_mod.llm_limiter.key_prefix == "llm_calls"

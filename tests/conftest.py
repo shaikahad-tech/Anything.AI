@@ -9,7 +9,13 @@ from pathlib import Path
 
 # Make the local packages importable without an editable install.
 ROOT = Path(__file__).resolve().parent.parent
-for rel in ("api", "workers", "packages/shared-types", "packages/llm-client", "packages/llm-prompts"):
+for rel in (
+    "api",
+    "workers",
+    "packages/shared-types",
+    "packages/llm-client",
+    "packages/llm-prompts",
+):
     p = str(ROOT / rel)
     if p not in sys.path:
         sys.path.insert(0, p)

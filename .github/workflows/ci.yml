@@ -1,0 +1,172 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHON_VERSION: "3.12"
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+      - run: pip install ruff==0.8.4
+      - name: ruff check
+        run: ruff check api workers packages tests eval
+      - name: ruff format
+        run: ruff format --check api workers packages tests
+
+  typecheck:
+    name: Type check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+      - run: pip install -r api/requirements.txt mypy==1.14.0
+      - name: install local packages
+        run: pip install -e packages/shared-types -e packages/llm-client -e packages/llm-prompts
+      # Scope is the shared packages and the API. The workers are excluded
+      # because Celery's decorators and the crawler libraries ship no type
+      # information; they are covered by the import check and the test suite.
+      - run: mypy packages/ api/app --ignore-missing-imports
+
+  test:
+    name: Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+      - run: pip install -r api/requirements.txt pytest==8.3.4 pytest-asyncio==0.25.0 tenacity==9.0.0
+      - run: pip install -e packages/shared-types -e packages/llm-client -e packages/llm-prompts
+      - name: pytest
+        run: python -m pytest tests/ -q
+
+  import-check:
+    name: Import check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+      # Both requirement sets: the API image alone does not carry the crawler
+      # dependencies, and workers.celery_app imports every task module.
+      - run: pip install -r api/requirements.txt -r workers/requirements.txt
+      - run: pip install -e packages/shared-types -e packages/llm-client -e packages/llm-prompts
+      - name: the API must construct
+        env:
+          ENVIRONMENT: test
+          DEBUG: "true"
+          PYTHONPATH: api:workers:packages/shared-types:packages/llm-client:packages/llm-prompts
+        run: |
+          python -c "
+          import app.main as m
+          spec = m.app.openapi()
+          print(f'{len(spec[\"paths\"])} API paths registered')
+          assert len(spec['paths']) >= 10
+          "
+      - name: the worker app must load and register its tasks
+        env:
+          ENVIRONMENT: test
+          PYTHONPATH: api:workers:packages/shared-types:packages/llm-client:packages/llm-prompts
+        run: |
+          python -c "
+          from workers.celery_app import app
+          app.loader.import_default_modules()
+          required = [
+              'workers.pipeline.run_pipeline_task',
+              'workers.tasks.crawl_article.crawl_article_task',
+              'workers.tasks.extraction.extraction_task',
+              'workers.tasks.contradiction.contradiction_task',
+              'workers.tasks.timeline.timeline_task',
+          ]
+          missing = [t for t in required if t not in app.tasks]
+          assert not missing, f'unregistered tasks: {missing}'
+          print(f'{len(app.tasks)} tasks registered')
+          "
+      - name: no vendor SDK may be imported
+        run: |
+          if grep -rnE "^\s*(import|from)\s+(anthropic|openai|voyageai|qdrant_client)" api workers --include=*.py; then
+            echo "::error::Provider SDK imported directly; use rhm_llm_client instead"
+            exit 1
+          fi
+          echo "no direct provider SDK imports"
+
+  prompt-check:
+    name: Prompt templates
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+      - run: pip install -e packages/llm-prompts
+      # A literal {id} in a template makes .format() raise KeyError at runtime.
+      # This is the check that catches it before a request does.
+      - run: |
+          python -c "
+          import rhm_llm_prompts as p
+          rendered = 0
+          for name in p.__all__:
+              template = getattr(p, name)
+              placeholders = {
+                  'topic': 'T', 'source_url': 'u', 'source_type': 'article',
+                  'published_at': '2024', 'chunk_text': 'c',
+                  'name_a': 'a', 'type_a': 't', 'context_a': 'x',
+                  'name_b': 'b', 'type_b': 't', 'context_b': 'y',
+                  'claim_a_id': 'A', 'claim_a_text': 'a', 'source_a_url': 'u',
+                  'source_a_credibility': 0.5, 'claim_b_id': 'B',
+                  'claim_b_text': 'b', 'source_b_url': 'u',
+                  'source_b_credibility': 0.5, 'retrieved_at': '2024',
+                  'claims_json': '[]', 'graph_summary_json': '{}',
+                  'mainstream_summary': 'm', 'minority_claims_json': '[]',
+              }
+              template.format(**placeholders)
+              rendered += 1
+          print(f'{rendered} prompt templates format cleanly')
+          "
+
+  docker:
+    name: Docker build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: build the API image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: api/Dockerfile
+          push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: build the worker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: workers/Dockerfile
+          push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

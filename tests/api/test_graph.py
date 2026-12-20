@@ -262,9 +262,7 @@ def test_node_mapper_uses_label_enum_and_display_fallbacks():
     Guards node display: name, then title, then a truncated text body must be
     used, and an unknown label must not raise.
     """
-    named = _raw_to_graph_node(
-        {"neo_id": 3, "labels": ["Person"], "props": {"name": "Ada"}}
-    )
+    named = _raw_to_graph_node({"neo_id": 3, "labels": ["Person"], "props": {"name": "Ada"}})
     assert named.type == "personNode"
     assert named.data.label == "Ada"
     assert named.data.node_type is NodeLabel.PERSON
@@ -318,20 +316,40 @@ async def test_contradictions_skips_pairs_with_a_bad_source(monkeypatch):
     good_a, good_b = str(uuid.uuid4()), str(uuid.uuid4())
     rows = [
         {
-            "claim_a_id": "a1", "claim_a_text": "up", "claim_b_id": "b1", "claim_b_text": "down",
-            "confidence": 0.8, "llm_rationale": "they disagree",
-            "source_a_id": good_a, "source_a_url": "https://a", "source_a_title": "A",
-            "source_a_type": "article", "source_a_credibility": 0.6,
-            "source_b_id": good_b, "source_b_url": "https://b", "source_b_title": "B",
-            "source_b_type": "paper", "source_b_credibility": 0.9,
+            "claim_a_id": "a1",
+            "claim_a_text": "up",
+            "claim_b_id": "b1",
+            "claim_b_text": "down",
+            "confidence": 0.8,
+            "llm_rationale": "they disagree",
+            "source_a_id": good_a,
+            "source_a_url": "https://a",
+            "source_a_title": "A",
+            "source_a_type": "article",
+            "source_a_credibility": 0.6,
+            "source_b_id": good_b,
+            "source_b_url": "https://b",
+            "source_b_title": "B",
+            "source_b_type": "paper",
+            "source_b_credibility": 0.9,
         },
         {
-            "claim_a_id": "a2", "claim_a_text": "x", "claim_b_id": "b2", "claim_b_text": "y",
-            "confidence": 0.3, "llm_rationale": None,
-            "source_a_id": "broken", "source_a_url": "https://c", "source_a_title": None,
-            "source_a_type": None, "source_a_credibility": None,
-            "source_b_id": good_b, "source_b_url": "https://b", "source_b_title": "B",
-            "source_b_type": "paper", "source_b_credibility": 0.9,
+            "claim_a_id": "a2",
+            "claim_a_text": "x",
+            "claim_b_id": "b2",
+            "claim_b_text": "y",
+            "confidence": 0.3,
+            "llm_rationale": None,
+            "source_a_id": "broken",
+            "source_a_url": "https://c",
+            "source_a_title": None,
+            "source_a_type": None,
+            "source_a_credibility": None,
+            "source_b_id": good_b,
+            "source_b_url": "https://b",
+            "source_b_title": "B",
+            "source_b_type": "paper",
+            "source_b_credibility": 0.9,
         },
     ]
 
@@ -352,6 +370,7 @@ async def test_graph_response_reports_truncation(monkeypatch):
     Guards the silent ``LIMIT`` that made a clipped graph look complete:
     truncated must be True once any label hits its node cap.
     """
+
     async def fake_run_query(cypher, params=None):
         if "MATCH (n:" in cypher:
             return [

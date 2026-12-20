@@ -30,12 +30,8 @@ def upgrade() -> None:
         """
     )
 
-    op.create_unique_constraint(
-        "uq_sources_rh_url", "sources", ["rabbit_hole_id", "url"]
-    )
-    op.create_index(
-        "ix_rabbit_holes_user_created", "rabbit_holes", ["user_id", "created_at"]
-    )
+    op.create_unique_constraint("uq_sources_rh_url", "sources", ["rabbit_hole_id", "url"])
+    op.create_index("ix_rabbit_holes_user_created", "rabbit_holes", ["user_id", "created_at"])
     op.create_index("ix_audit_log_user_id", "audit_log", ["user_id"])
     op.create_index("ix_audit_log_rabbit_hole_id", "audit_log", ["rabbit_hole_id"])
 

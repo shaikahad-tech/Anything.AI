@@ -44,9 +44,9 @@ class NarratorService:
         graph = await self._graph.get_react_flow_graph(rabbit_hole_id)
         contradictions = await self._graph.get_contradictions(rabbit_hole_id)
 
-        claims = [
-            n for n in graph.nodes if n.data.node_type.value == "Claim"
-        ][:MAX_CLAIMS_IN_SUMMARY]
+        claims = [n for n in graph.nodes if n.data.node_type.value == "Claim"][
+            :MAX_CLAIMS_IN_SUMMARY
+        ]
 
         summary = {
             "topic": topic,
@@ -102,8 +102,7 @@ class NarratorService:
 
         if not contradictions.pairs:
             return (
-                DEVIL_BANNER
-                + "No contradictions were found in this rabbit hole. A Devil's "
+                DEVIL_BANNER + "No contradictions were found in this rabbit hole. A Devil's "
                 "Advocate brief needs at least one genuinely contested claim — "
                 "widen the source set or crawl deeper, then try again."
             )

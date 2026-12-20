@@ -62,26 +62,29 @@ class RabbitHole(Base):
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
     )
 
-    __table_args__ = (
-        Index("ix_rabbit_holes_user_created", "user_id", "created_at"),
-    )
+    __table_args__ = (Index("ix_rabbit_holes_user_created", "user_id", "created_at"),)
 
     user: Mapped[User] = relationship(back_populates="rabbit_holes")
-    jobs: Mapped[list[Job]] = relationship(back_populates="rabbit_hole", cascade="all, delete-orphan")
-    sources: Mapped[list[Source]] = relationship(back_populates="rabbit_hole", cascade="all, delete-orphan")
+    jobs: Mapped[list[Job]] = relationship(
+        back_populates="rabbit_hole", cascade="all, delete-orphan"
+    )
+    sources: Mapped[list[Source]] = relationship(
+        back_populates="rabbit_hole", cascade="all, delete-orphan"
+    )
 
 
 class Source(Base):
     __tablename__ = "sources"
     # A page is one source per rabbit hole. Without this, every re-crawl created
     # a duplicate row and double-counted source_count.
-    __table_args__ = (
-        UniqueConstraint("rabbit_hole_id", "url", name="uq_sources_rh_url"),
-    )
+    __table_args__ = (UniqueConstraint("rabbit_hole_id", "url", name="uq_sources_rh_url"),)
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     rabbit_hole_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("rabbit_holes.id", ondelete="CASCADE"), nullable=False, index=True
+        UUID(as_uuid=True),
+        ForeignKey("rabbit_holes.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
     )
     url: Mapped[str] = mapped_column(Text, nullable=False)
     source_type: Mapped[str] = mapped_column(String(32), nullable=False)
@@ -91,7 +94,9 @@ class Source(Base):
     credibility_score: Mapped[float | None] = mapped_column(Float)
     bias_score: Mapped[float | None] = mapped_column(Float)
     s3_blob_key: Mapped[str | None] = mapped_column(Text)
-    retrieved_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    retrieved_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )
 
     rabbit_hole: Mapped[RabbitHole] = relationship(back_populates="sources")
 
@@ -101,7 +106,10 @@ class Job(Base):
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     rabbit_hole_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("rabbit_holes.id", ondelete="CASCADE"), nullable=False, index=True
+        UUID(as_uuid=True),
+        ForeignKey("rabbit_holes.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
     )
     celery_task_id: Mapped[str | None] = mapped_column(String(256), index=True)
     job_type: Mapped[str] = mapped_column(String(64), nullable=False)

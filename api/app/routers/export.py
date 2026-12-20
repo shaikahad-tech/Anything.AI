@@ -29,6 +29,4 @@ async def export_rabbit_hole(
     try:
         return await ExportService().export(rh, body.format)
     except ExportUnavailable as exc:
-        raise HTTPException(
-            status_code=status.HTTP_501_NOT_IMPLEMENTED, detail=str(exc)
-        ) from exc
+        raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail=str(exc)) from exc

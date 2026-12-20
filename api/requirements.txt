@@ -24,6 +24,7 @@ reportlab==4.2.5
 celery[redis]==5.4.0
 
 # --- Observability ---
+prometheus-client==0.21.1
 structlog==24.4.0
 sentry-sdk[fastapi]==2.19.2
 opentelemetry-api==1.29.0

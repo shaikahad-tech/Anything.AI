@@ -61,8 +61,7 @@ class RateLimiter:
             raise HTTPException(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                 detail=(
-                    f"Rate limit exceeded: {self.max_requests} requests per "
-                    f"{self.window_seconds}s."
+                    f"Rate limit exceeded: {self.max_requests} requests per {self.window_seconds}s."
                 ),
                 headers={"Retry-After": str(retry_after)},
             )

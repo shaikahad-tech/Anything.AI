@@ -100,9 +100,7 @@ class ExportService:
         claims = [n for n in graph.nodes if n.data.node_type.value == "Claim"]
         sources = [n for n in graph.nodes if n.data.node_type.value == "Source"]
         entities = [
-            n
-            for n in graph.nodes
-            if n.data.node_type.value in ("Person", "Organization", "Event")
+            n for n in graph.nodes if n.data.node_type.value in ("Person", "Organization", "Event")
         ]
 
         claims_by_source: dict[str, list] = {}
@@ -113,7 +111,9 @@ class ExportService:
 
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-            zf.writestr("README.md", self._index_note(rh, claims, sources, entities, contradictions))
+            zf.writestr(
+                "README.md", self._index_note(rh, claims, sources, entities, contradictions)
+            )
 
             for claim in claims:
                 name = f"Claims/{_note_name(claim.data.properties.get('id') or claim.id)}.md"
@@ -128,9 +128,7 @@ class ExportService:
                 zf.writestr(name, self._entity_note(entity))
 
             if contradictions.pairs:
-                zf.writestr(
-                    "Contradictions.md", self._contradictions_note(contradictions.pairs)
-                )
+                zf.writestr("Contradictions.md", self._contradictions_note(contradictions.pairs))
 
         url = await self._upload_blob(
             f"exports/{rh.id}/vault.zip", buf.getvalue(), "application/zip"
@@ -148,8 +146,10 @@ class ExportService:
         lines = [
             f"# {rh.topic}",
             "",
-            (f"*Rabbit hole created {rh.created_at:%Y-%m-%d}. "
-            f"Exported {datetime.now(UTC):%Y-%m-%d %H:%M} UTC.*"),
+            (
+                f"*Rabbit hole created {rh.created_at:%Y-%m-%d}. "
+                f"Exported {datetime.now(UTC):%Y-%m-%d %H:%M} UTC.*"
+            ),
             "",
             f"- Claims: {len(claims)}",
             f"- Sources: {len(sources)}",
@@ -231,7 +231,9 @@ class ExportService:
             "## Properties",
             "",
             "```json",
-            json.dumps({k: v for k, v in props.items() if not k.startswith("_")}, indent=2, default=str),
+            json.dumps(
+                {k: v for k, v in props.items() if not k.startswith("_")}, indent=2, default=str
+            ),
             "```",
         ]
         return "\n".join(lines) + "\n"
@@ -240,8 +242,10 @@ class ExportService:
         lines = ["# Contradictions", ""]
         for pair in pairs:
             lines += [
-                (f"## {pair.confidence:.2f} — [[Claims/{_note_name(pair.claim_a_id)}]] vs "
-                f"[[Claims/{_note_name(pair.claim_b_id)}]]"),
+                (
+                    f"## {pair.confidence:.2f} — [[Claims/{_note_name(pair.claim_a_id)}]] vs "
+                    f"[[Claims/{_note_name(pair.claim_b_id)}]]"
+                ),
                 "",
                 f"- **A:** {pair.claim_a_text}",
                 f"  - Source: [{pair.source_a.title or pair.source_a.url}]({pair.source_a.url})",
@@ -270,9 +274,7 @@ class ExportService:
                 "format=json / format=obsidian."
             ) from exc
 
-        url = await self._upload_blob(
-            f"exports/{rh.id}/report.pdf", data, "application/pdf"
-        )
+        url = await self._upload_blob(f"exports/{rh.id}/report.pdf", data, "application/pdf")
         return self._response(url)
 
     # ------------------------------------------------------------------
@@ -301,9 +303,7 @@ class ExportService:
             region_name=settings.S3_REGION,
             config=Config(signature_version="s3v4"),
         )
-        s3.put_object(
-            Bucket=settings.S3_BUCKET, Key=key, Body=data, ContentType=content_type
-        )
+        s3.put_object(Bucket=settings.S3_BUCKET, Key=key, Body=data, ContentType=content_type)
         url: str = s3.generate_presigned_url(
             "get_object",
             Params={"Bucket": settings.S3_BUCKET, "Key": key},
@@ -335,10 +335,14 @@ def _note_name(raw: object) -> str:
 def _fmt(value: object) -> str:
     if value is None:
         return "unknown"
-    try:
+    if isinstance(value, (int, float)):
         return f"{float(value):.2f}"
-    except (TypeError, ValueError):
-        return str(value)
+    if isinstance(value, str):
+        try:
+            return f"{float(value):.2f}"
+        except ValueError:
+            return value
+    return str(value)
 
 
 def _render_pdf(rh: RabbitHole, graph: GraphResponse, contradictions) -> bytes:  # type: ignore[no-untyped-def]
@@ -410,9 +414,4 @@ def _render_pdf(rh: RabbitHole, graph: GraphResponse, contradictions) -> bytes: 
 
 
 def _esc(text: str) -> str:
-    return (
-        str(text)
-        .replace("&", "&amp;")
-        .replace("<", "&lt;")
-        .replace(">", "&gt;")
-    )
+    return str(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")

@@ -37,6 +37,7 @@ from rhm_shared_types.models import (
     GraphResponse,
     NodeLabel,
     SourceResponse,
+    SourceType,
     TimelineEvent,
     TimelineResponse,
 )
@@ -206,12 +207,18 @@ class GraphService:
         pairs: list[ContradictionPair] = []
         for r in rows:
             source_a = _raw_to_source_response(
-                r["source_a_id"], r["source_a_url"], r["source_a_title"],
-                r["source_a_type"], r["source_a_credibility"],
+                r["source_a_id"],
+                r["source_a_url"],
+                r["source_a_title"],
+                r["source_a_type"],
+                r["source_a_credibility"],
             )
             source_b = _raw_to_source_response(
-                r["source_b_id"], r["source_b_url"], r["source_b_title"],
-                r["source_b_type"], r["source_b_credibility"],
+                r["source_b_id"],
+                r["source_b_url"],
+                r["source_b_title"],
+                r["source_b_type"],
+                r["source_b_credibility"],
             )
             if source_a is None or source_b is None:
                 continue
@@ -365,10 +372,14 @@ def _raw_to_source_response(
     if parsed is None:
         log.warning("graph.bad_source_id", source_id=source_id)
         return None
+    try:
+        parsed_type = SourceType(str(source_type or "article"))
+    except ValueError:
+        parsed_type = SourceType.ARTICLE
     return SourceResponse(
         id=parsed,
         url=str(url or ""),
-        source_type=str(source_type or "article"),
+        source_type=parsed_type,
         title=title,
         credibility_score=credibility,
         retrieved_at=_now(),

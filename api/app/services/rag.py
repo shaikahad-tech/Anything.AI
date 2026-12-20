@@ -31,6 +31,7 @@ from rhm_shared_types.models import (
     ChatResponse,
     Citation,
     SourceResponse,
+    SourceType,
 )
 
 log = structlog.get_logger(__name__)
@@ -239,11 +240,15 @@ class RAGService:
                 # A malformed source id must not take down the whole answer.
                 log.warning("rag.bad_source_id", source_id=claim.source_id)
                 continue
+            try:
+                claim_type = SourceType(claim.source_type)
+            except ValueError:
+                claim_type = SourceType.ARTICLE
             sources.append(
                 SourceResponse(
                     id=source_uuid,
                     url=claim.source_url,
-                    source_type=claim.source_type,
+                    source_type=claim_type,
                     title=claim.source_title,
                     credibility_score=claim.credibility_score,
                 )

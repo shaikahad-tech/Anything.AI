@@ -117,11 +117,7 @@ class Settings(BaseSettings):
     @property
     def dev_auth_bypass(self) -> bool:
         """True only for an explicitly local, non-production run with no Clerk."""
-        return (
-            self.ENVIRONMENT == "development"
-            and self.DEBUG
-            and not self.CLERK_SECRET_KEY
-        )
+        return self.ENVIRONMENT == "development" and self.DEBUG and not self.CLERK_SECRET_KEY
 
 
 @lru_cache(maxsize=1)

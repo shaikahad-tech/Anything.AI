@@ -17,9 +17,7 @@ from rhm_shared_types.models import NarrativeResponse, NarrativeType
 router = APIRouter(tags=["narrator"])
 
 
-@router.post(
-    "/rabbitholes/{rabbit_hole_id}/narrative", response_model=NarrativeResponse
-)
+@router.post("/rabbitholes/{rabbit_hole_id}/narrative", response_model=NarrativeResponse)
 async def generate_narrative(
     rabbit_hole_id: uuid.UUID,
     user: CurrentUser,
@@ -39,9 +37,7 @@ async def generate_narrative(
     return NarrativeResponse(text=text, type=NarrativeType.NARRATIVE)
 
 
-@router.post(
-    "/rabbitholes/{rabbit_hole_id}/devils-advocate", response_model=NarrativeResponse
-)
+@router.post("/rabbitholes/{rabbit_hole_id}/devils-advocate", response_model=NarrativeResponse)
 async def generate_devils_advocate(
     rabbit_hole_id: uuid.UUID,
     user: CurrentUser,

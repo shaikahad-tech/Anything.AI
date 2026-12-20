@@ -93,7 +93,9 @@ def test_production_reports_every_problem_at_once():
     unsafe value only to be told about the next one on the following boot.
     """
     with pytest.raises(ValidationError) as excinfo:
-        build(DEBUG=True, SECRET_KEY="dev-secret-key-change-in-production-min32", CLERK_SECRET_KEY="")
+        build(
+            DEBUG=True, SECRET_KEY="dev-secret-key-change-in-production-min32", CLERK_SECRET_KEY=""
+        )
     message = str(excinfo.value)
     assert "DEBUG" in message
     assert "SECRET_KEY" in message

@@ -28,6 +28,7 @@ from sqlalchemy.exc import InterfaceError, OperationalError
 
 from app.config import settings
 from app.db.neo4j_client import close_driver, verify_connectivity
+from app.metrics import setup_metrics
 from app.routers import chat, export, narrator, rabbitholes, sources, ws
 from app.services.retrieval import QdrantRestStore
 from app.telemetry import setup_telemetry
@@ -104,6 +105,9 @@ def create_app() -> FastAPI:
     app.include_router(export.router, prefix="/api/v1")
     app.include_router(narrator.router, prefix="/api/v1")
     app.include_router(ws.router)
+
+    # After the routers, so route templates resolve for the request histogram.
+    setup_metrics(app)
 
     @app.exception_handler(OperationalError)
     @app.exception_handler(InterfaceError)

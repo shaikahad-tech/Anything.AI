@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 import structlog
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.celery_client import EXPAND_ENTITY, EXPAND_TOPIC, send_task
+from app.celery_client import EXPAND_ENTITY, RUN_PIPELINE, send_task
 from app.db.models import Job, RabbitHole
 from app.pubsub import PubSub
 from rhm_shared_types.models import SourceType
@@ -34,7 +34,7 @@ class IngestionService:
         source_types: list[SourceType],
     ) -> None:
         task_id = await send_task(
-            EXPAND_TOPIC,
+            RUN_PIPELINE,
             kwargs={
                 "rabbit_hole_id": str(rabbit_hole_id),
                 "topic": topic,
@@ -48,7 +48,7 @@ class IngestionService:
             Job(
                 rabbit_hole_id=rabbit_hole_id,
                 celery_task_id=task_id,
-                job_type="expansion",
+                job_type="pipeline",
                 status="running",
                 query=topic,
                 started_at=datetime.now(UTC),

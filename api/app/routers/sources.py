@@ -14,6 +14,7 @@ from rhm_shared_types.models import (
     CredibilityBreakdown,
     CredibilityResponse,
     SourceResponse,
+    SourceType,
 )
 
 router = APIRouter(tags=["sources"])
@@ -39,10 +40,15 @@ async def get_source_credibility(
 
     # A source is only reachable if it belongs to a rabbit hole this user owns.
     # The original query selected by source id alone — an IDOR across tenants.
+    try:
+        source_type = SourceType(source.source_type)
+    except ValueError:
+        source_type = SourceType.ARTICLE
+
     return CredibilityResponse(
         source_id=source.id,
         url=source.url,
-        source_type=source.source_type,
+        source_type=source_type,
         credibility_score=source.credibility_score,
         bias_score=source.bias_score,
         retrieved_at=source.retrieved_at,

@@ -53,9 +53,7 @@ async def _authorize(websocket: WebSocket, rabbit_hole_id: str) -> AuthUser | No
 
     async with AsyncSessionLocal() as db:
         result = await db.execute(
-            select(RabbitHole.id).where(
-                RabbitHole.id == rh_uuid, RabbitHole.user_id == user.id
-            )
+            select(RabbitHole.id).where(RabbitHole.id == rh_uuid, RabbitHole.user_id == user.id)
         )
         if result.scalar_one_or_none() is None:
             await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
@@ -121,12 +119,8 @@ async def collab_ws(websocket: WebSocket, rabbit_hole_id: str) -> None:
     try:
         async with pubsub.subscribe(channel) as queue:
             relay = asyncio.create_task(_collab_relay_out(websocket, queue, peer_id))
-            ingest = asyncio.create_task(
-                _collab_relay_in(websocket, pubsub, channel, peer_id)
-            )
-            done, pending = await asyncio.wait(
-                {relay, ingest}, return_when=asyncio.FIRST_COMPLETED
-            )
+            ingest = asyncio.create_task(_collab_relay_in(websocket, pubsub, channel, peer_id))
+            done, pending = await asyncio.wait({relay, ingest}, return_when=asyncio.FIRST_COMPLETED)
             for task in pending:
                 task.cancel()
             for task in done:
@@ -139,9 +133,7 @@ async def collab_ws(websocket: WebSocket, rabbit_hole_id: str) -> None:
         log.info("ws.collab.disconnected", rabbit_hole_id=rabbit_hole_id)
 
 
-async def _collab_relay_out(
-    websocket: WebSocket, queue: asyncio.Queue, peer_id: str
-) -> None:
+async def _collab_relay_out(websocket: WebSocket, queue: asyncio.Queue, peer_id: str) -> None:
     while True:
         message = await queue.get()
         if isinstance(message, bytes):

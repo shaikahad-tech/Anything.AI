@@ -346,7 +346,9 @@ class ChatClient:
                 async with httpx.AsyncClient(timeout=self._timeout) as client:
                     resp = await client.post(url, json=payload, headers=headers)
                 if resp.status_code in (429, 500, 502, 503, 504):
-                    raise LLMError(f"retryable provider status {resp.status_code}: {resp.text[:200]}")
+                    raise LLMError(
+                        f"retryable provider status {resp.status_code}: {resp.text[:200]}"
+                    )
                 if resp.status_code >= 400:
                     # 4xx other than 429 will not fix itself; surface it plainly.
                     raise LLMNotConfigured(
@@ -387,9 +389,7 @@ class EmbeddingClient:
     def model(self) -> str:
         return embedding_model()
 
-    async def embed(
-        self, texts: list[str], *, input_type: str = "document"
-    ) -> list[list[float]]:
+    async def embed(self, texts: list[str], *, input_type: str = "document") -> list[list[float]]:
         """
         Embed ``texts``.
 
@@ -522,15 +522,19 @@ def describe() -> dict[str, Any]:
     """Resolved configuration, for /health and startup logs."""
     out: dict[str, Any] = {}
     try:
-        provider, _, base = _resolve_chat_provider()
-        out.update(chat_provider=provider, chat_base=base, chat_model_fast=fast_model())
+        chat_provider, _, chat_base = _resolve_chat_provider()
+        out.update(
+            chat_provider=chat_provider,
+            chat_base=chat_base,
+            chat_model_fast=fast_model(),
+        )
     except LLMError as exc:
         out["chat_provider"] = f"unconfigured: {exc}"
     try:
-        provider, _, base = _resolve_embed_provider()
+        embed_provider, _, embed_base = _resolve_embed_provider()
         out.update(
-            embedding_provider=provider,
-            embedding_base=base,
+            embedding_provider=embed_provider,
+            embedding_base=embed_base,
             embedding_model=embedding_model(),
             embedding_dim=embedding_dimension(),
         )

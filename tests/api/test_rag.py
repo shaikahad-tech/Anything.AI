@@ -66,7 +66,11 @@ def claim(
     source_title: str | None = None,
 ) -> RetrievedClaim:
     """A retrieved claim with a valid UUID source id by default."""
-    sid = source_id if source_id is not None else str(uuid.uuid5(uuid.NAMESPACE_URL, f"src:{claim_id}"))
+    sid = (
+        source_id
+        if source_id is not None
+        else str(uuid.uuid5(uuid.NAMESPACE_URL, f"src:{claim_id}"))
+    )
     return RetrievedClaim(
         claim_id=claim_id,
         text=text,
@@ -306,8 +310,7 @@ async def test_history_is_trimmed_to_the_last_eight_turns(rh_id):
     the current question must be the final message.
     """
     history = [
-        {"role": "user" if i % 2 == 0 else "assistant", "content": f"turn {i}"}
-        for i in range(12)
+        {"role": "user" if i % 2 == 0 else "assistant", "content": f"turn {i}"} for i in range(12)
     ]
     chat = FakeChat(text="[claim:c1]")
     service, _, _ = make_service([claim("c1", "one")], chat)

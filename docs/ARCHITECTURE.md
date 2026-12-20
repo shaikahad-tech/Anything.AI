@@ -12,8 +12,8 @@
 | Orchestration | **Celery + Redis** | Temporal adds ops overhead; Celery retry/backoff/chord covers all pipeline needs |
 | Auth scope | **Multi-tenant SaaS** from day 1 | Multiplayer + billing require it; Clerk for JWT auth |
 | Hosting | **Docker Compose (dev) → Railway/Fly.io (prod)** | Avoids k8s overhead until load demands it |
-| LLM routing | **Claude Haiku for bulk extraction, Claude Sonnet for contradiction + synthesis** | Best quality/cost; Anthropic SDK throughout |
-| Vector DB | **Qdrant** | Better production filtering than pgvector at this scale |
+| LLM routing | **Fast model for bulk extraction, quality model for contradiction + synthesis** | Best quality/cost; provider-agnostic over plain HTTP (`rhm_llm_client`), no vendor SDK |
+| Vector DB | **Qdrant** | Better production filtering than pgvector at this scale. Called over REST, not the SDK |
 | Graph DB | **Neo4j 5.x + APOC + GDS** | Native graph algorithms, full-text indexes |
 
 ---
@@ -57,52 +57,51 @@
 
 ## 3. Repository Layout
 
+The layout is flat. An earlier revision of this document described an `apps/`
+tree; that directory never existed, and every Docker Compose path pointed at it.
+
 ```
-rabbit-hole-mapper/
-├── apps/
-│   ├── api/                   # FastAPI gateway — auth, REST API, WebSocket hub
-│   │   ├── app/
-│   │   │   ├── main.py        # FastAPI app factory
-│   │   │   ├── config.py      # pydantic-settings Settings
-│   │   │   ├── auth.py        # Clerk JWT validation
-│   │   │   ├── pubsub.py      # Redis pub/sub for WebSocket fanout
-│   │   │   ├── telemetry.py   # OpenTelemetry (optional)
-│   │   │   ├── db/
-│   │   │   │   ├── postgres.py      # Async SQLAlchemy session factory
-│   │   │   │   ├── neo4j_client.py  # Parameterized Cypher query runner
-│   │   │   │   └── models.py        # ORM: users, rabbit_holes, sources, jobs, billing
-│   │   │   ├── routers/       # FastAPI routers (one file per resource)
-│   │   │   ├── services/      # Business logic (graph, ingestion, RAG, export, narrator)
-│   │   │   └── middleware/    # Rate limiting
-│   │   └── alembic/           # PostgreSQL migrations
-│   ├── workers/               # Celery workers
-│   │   └── workers/
-│   │       ├── celery_app.py  # Celery app + queue routing
-│   │       ├── tasks/         # One file per pipeline stage
-│   │       └── utils/         # Shared utilities (pubsub, s3, db)
-│   ├── web/                   # React + ReactFlow frontend
-│   │   └── src/
-│   │       ├── api/client.ts  # Typed fetch wrapper
-│   │       ├── store/         # Zustand global state
-│   │       ├── components/    # React components + graph nodes/edges
-│   │       ├── hooks/         # Custom hooks (WebSocket)
-│   │       ├── pages/         # Route-level components
-│   │       └── utils/         # Layout algorithms
-│   └── extension/             # Chrome MV3 browser extension
+anything-ai/
+├── api/                       # FastAPI gateway
+│   ├── app/
+│   │   ├── main.py            # app factory, lifespan, error handlers
+│   │   ├── config.py          # Settings + production guards
+│   │   ├── auth.py            # Clerk JWT (iss/azp verified)
+│   │   ├── celery_client.py   # dispatch-by-name producer
+│   │   ├── deps.py            # service wiring, user upsert
+│   │   ├── pubsub.py          # Redis fanout for WebSockets
+│   │   ├── db/                # postgres, neo4j_client, ORM models
+│   │   ├── routers/           # one file per resource
+│   │   ├── services/          # graph, retrieval, rag, narrator, export, ingestion
+│   │   └── middleware/        # rate limiting
+│   ├── alembic/               # migrations
+│   ├── Dockerfile
+│   └── requirements.txt
+├── workers/                   # Celery workers
+│   └── workers/
+│       ├── celery_app.py      # queues, time limits, retry annotations, beat
+│       ├── pipeline.py        # the chord DAG (entry point)
+│       ├── tasks/             # one module per pipeline stage
+│       └── utils/             # vector (Qdrant REST), s3, db, pubsub
 ├── packages/
-│   ├── shared-types/          # Pydantic models — rhm_shared_types package
-│   │   └── rhm_shared_types/  # Installable: pip install -e packages/shared-types
-│   ├── llm-prompts/           # Versioned prompt templates — rhm_llm_prompts package
-│   │   └── rhm_llm_prompts/   # Installable: pip install -e packages/llm-prompts
-│   └── graph-schema/          # Neo4j Cypher constraints + init script
-├── infra/
-│   └── docker/
-│       ├── docker-compose.yml # Full stack (all 8 infra services + 3 app services)
-│       └── prometheus.yml     # Scrape config
-├── tests/
-│   ├── api/                   # pytest: API endpoints + service unit tests
-│   └── workers/               # pytest: worker unit tests (no infra needed)
-└── pytest.ini                 # pythonpath, asyncio_mode, test env vars
+│   ├── shared-types/          # rhm_shared_types — the API contract
+│   ├── llm-client/            # rhm_llm_client — provider-agnostic chat + embeddings
+│   ├── llm-prompts/           # rhm_llm_prompts — versioned templates
+│   └── graph-schema/          # Cypher constraints, indexes, init script
+├── web/                       # React + TypeScript frontend
+├── extension/                 # Chrome MV3 browser extension
+├── eval/                      # offline retrieval evaluation harness
+├── tests/                     # pytest — no external services required
+├── infra/                     # docker compose, prometheus, grafana
+├── deploy/                    # Fly.io configs, runbook
+├── docs/                      # this file, DESIGN.md
+└── .github/workflows/ci.yml
+```
+
+All three Python packages under `packages/` are installable:
+
+```bash
+pip install -e packages/shared-types -e packages/llm-client -e packages/llm-prompts
 ```
 
 ---
@@ -111,7 +110,7 @@ rabbit-hole-mapper/
 
 | Service | File(s) | Responsibility |
 |---|---|---|
-| API Gateway | `apps/api/app/main.py` | Auth, routing, WebSocket fanout |
+| API Gateway | `api/app/main.py` | Auth, routing, WebSocket fanout |
 | Ingestion Orchestrator | `services/ingestion.py` | Topic → query expansion → Celery fan-out |
 | Crawler Workers | `tasks/crawl_*.py` | One per source type, isolated failure domains |
 | Extraction Service | `tasks/extraction.py` | Chunk → NER → LLM claims → Neo4j + Qdrant |
@@ -169,7 +168,7 @@ rabbit-hole-mapper/
 
 Tables: `users`, `rabbit_holes`, `sources`, `jobs`, `audit_log`, `billing_usage`
 
-Migration: `apps/api/alembic/versions/001_initial_schema.py`
+Migration: `api/alembic/versions/001_initial_schema.py` (+ `002` for source uniqueness)
 
 ---
 
@@ -228,15 +227,26 @@ WS     /ws/collab/{id}                     → Yjs CRDT + cursor positions
 
 ## 10. LLM Model Routing
 
-| Operation | Model | Reason |
+| Operation | Model role | Reason |
 |---|---|---|
-| Query expansion | `claude-haiku-4-5` | Low stakes, high volume |
-| Claim extraction | `claude-haiku-4-5` | High volume, cheap |
-| Temporal extraction | `claude-haiku-4-5` | Structured, low stakes |
-| Contradiction adjudication | `claude-sonnet-4-5` | High stakes — visible errors |
-| Documentary narrative | `claude-sonnet-4-5` | Quality synthesis |
-| Devil's Advocate | `claude-sonnet-4-5` | Quality synthesis |
-| RAG chat answers | `claude-haiku-4-5` | Interactive latency-sensitive |
+| Query expansion | fast | Low stakes, high volume |
+| Claim extraction | fast | High volume, cheap |
+| Temporal extraction | fast | Structured, low stakes |
+| Contradiction adjudication | quality | High stakes — visible errors |
+| Documentary narrative | quality | Quality synthesis |
+| Devil's Advocate | quality | Quality synthesis |
+| RAG chat answers | quality | Correctness matters more than latency here |
+
+The concrete model is resolved at runtime from whichever provider is configured:
+`LLM_MODEL_FAST` / `LLM_MODEL_QUALITY`, defaulting per provider. Anthropic, any
+OpenAI-compatible endpoint, and local Ollama are all supported. **No vendor SDK is
+imported anywhere** — everything speaks HTTP, and CI fails the build if an SDK
+import reappears.
+
+**Embeddings** are resolved by the same shared module in both the API and the
+workers, so the read and write paths cannot disagree about the vector dimension.
+An unknown model raises rather than guessing; `EMBEDDING_DIM` pins it explicitly
+for self-hosted models.
 
 **Token budget:** `MAX_COST_PER_RABBIT_HOLE = $2.00` (configurable in `.env`)
 
@@ -258,17 +268,25 @@ WS     /ws/collab/{id}                     → Yjs CRDT + cursor positions
 
 ## 12. Definition of Done Checklist
 
-- [x] Every visible claim traces to a specific source span — zero orphan claims
-- [x] Contradiction edges always carry a rationale and confidence score, never bare
-- [x] Clean mode and Board mode both functional on the same underlying graph
-- [x] Crawl jobs survive worker restarts (`task_acks_late=True`, `task_reject_on_worker_lost=True`)
-- [x] No Cypher built via string concatenation in the codebase
-- [x] CI blocks merge on failing tests or lint (`.github/workflows/ci.yml`)
-- [x] Export to Obsidian produces vault with working backlinks
-- [ ] Cost-per-rabbit-hole tracked in admin dashboard (Phase 7)
-- [ ] Full multiplayer CRDT (Phase 6 polish)
+Status reflects what is verified by the test suite and CI, not what was intended.
 
----
+- [x] Every visible claim traces to a specific source span. The quoted span must be
+      locatable in the source text (whitespace-insensitive) or the claim is dropped,
+      and character offsets are derived rather than taken from the model.
+- [x] Contradiction edges always carry a rationale and a confidence score.
+- [x] Citation verification: every `[claim:...]` in an answer is checked against the
+      retrieved set and returned with a `verified` flag.
+- [x] No Cypher built from unvalidated input. Labels and relationship types are
+      validated against the `NodeLabel` / `EdgeType` enums before interpolation.
+- [x] CI blocks merge on lint, type check, tests, import check, and Docker build.
+- [x] The pipeline reaches a terminal state: a chord DAG marks a rabbit hole
+      `completed` or `failed`, and a beat task sweeps stuck jobs.
+- [x] Export to Obsidian produces a vault with claim, source and entity notes that
+      actually cross-link.
+- [ ] Cost-per-rabbit-hole is recorded per LLM call in logs and metrics; the spend
+      cap is enforced at dispatch, not against a ledger of completed calls.
+- [ ] Full multiplayer CRDT: the collaboration channel is authenticated and
+      origin-filtered, but Yjs merge is client-side only.
 
 ## 13. Local Development Setup
 
@@ -290,7 +308,7 @@ pip install -e packages/shared-types -e packages/llm-prompts
 python packages/graph-schema/init_schema.py
 
 # 5. Run Alembic migrations
-cd apps/api
+cd api
 alembic upgrade head
 
 # 6. Run tests (no infra needed for unit tests)
@@ -298,10 +316,10 @@ cd ../..
 pytest tests/workers/ tests/api/test_graph_service.py -v
 
 # 7. Start frontend
-cd apps/web && npm install && npm run dev
+cd web && npm install && npm run dev
 
 # 8. Start API (separate terminal)
-cd apps/api && uvicorn app.main:app --reload
+cd api && uvicorn app.main:app --reload
 ```
 
 The API is at http://localhost:8000/docs · React app at http://localhost:3000

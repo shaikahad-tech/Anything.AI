@@ -84,9 +84,7 @@ def test_rrf_fuses_and_records_every_arm():
     b = _to_claim(payload("b", "beta"))
     c = _to_claim(payload("c", "gamma"))
 
-    fused = reciprocal_rank_fusion(
-        {"dense": [a, b], "lexical": [b, c], "graph": [c]}
-    )
+    fused = reciprocal_rank_fusion({"dense": [a, b], "lexical": [b, c], "graph": [c]})
     by_id = {x.claim_id: x for x in fused}
 
     # 'b' appears in two arms, so it must outrank items seen once.

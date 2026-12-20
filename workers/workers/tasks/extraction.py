@@ -38,12 +38,7 @@ from typing import Any
 import httpx
 import structlog
 from neo4j import GraphDatabase
-from tenacity import (
-    retry,
-    retry_if_exception_type,
-    stop_after_attempt,
-    wait_exponential,
-)
+from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
 from rhm_llm_client import LLMError, SyncChatClient, SyncEmbeddingClient, fast_model
 from rhm_llm_prompts import CLAIM_EXTRACTION_V1
@@ -271,10 +266,19 @@ def _run_extraction(
                 """,
                 {
                     "claims": [
-                        {k: c[k] for k in (
-                            "id", "text", "confidence", "sentiment", "stance",
-                            "source_span_text", "source_span_start", "source_span_end",
-                        )}
+                        {
+                            k: c[k]
+                            for k in (
+                                "id",
+                                "text",
+                                "confidence",
+                                "sentiment",
+                                "stance",
+                                "source_span_text",
+                                "source_span_start",
+                                "source_span_end",
+                            )
+                        }
                         for c in claims
                     ],
                     "rabbit_hole_id": rabbit_hole_id,
@@ -284,6 +288,8 @@ def _run_extraction(
 
             # Entities, grouped by label so the label stays a literal.
             for label in ("Person", "Organization", "Event"):
+                # The label is a literal from the loop above, never user input;
+                # every value inside the query is still a bound parameter.
                 session.run(
                     f"""
                     UNWIND $claims AS c
@@ -293,7 +299,10 @@ def _run_extraction(
                     ON CREATE SET ent.name = e.name, ent.rabbit_hole_id = $rabbit_hole_id
                     MERGE (cl)-[:MENTIONS]->(ent)
                     """,
-                    {"claims": _entities_for_label(claims, label), "rabbit_hole_id": rabbit_hole_id},
+                    {
+                        "claims": _entities_for_label(claims, label),
+                        "rabbit_hole_id": rabbit_hole_id,
+                    },
                 )
 
             session.run(
@@ -330,16 +339,31 @@ def _run_extraction(
         dropped=dropped,
     )
 
-    # Contradiction detection is a debounced follow-up, not a per-source storm.
-    app.send_task(
-        "workers.tasks.contradiction.contradiction_task",
-        kwargs={"rabbit_hole_id": rabbit_hole_id},
-        queue="contradiction",
-        countdown=30,
+    # --- DAG hand-off ------------------------------------------------------
+    # Contradiction is no longer fired per source. It used to be dispatched here
+    # with a 30s countdown, so a hole with N sources ran the pass N times,
+    # re-adjudicating the same pairs (the CHECKED edges made it cheap-ish, not
+    # correct). The single pass now belongs to the orchestrator:
+    #
+    #   chord(crawls) → chord(extractions) → contradiction → timeline → complete
+    #
+    # In a chord-managed run (workers.pipeline.run_pipeline) this call only
+    # reports progress — finalize_hole_task owns the tail. In a legacy run
+    # (expansion.expand_topic_task's plain group) it refreshes the quiet-period
+    # clock so finalize_when_quiet_task can close the hole once nothing has
+    # arrived for PIPELINE_QUIET_PERIOD_SECONDS.
+    from workers.pipeline import on_extraction_complete
+
+    on_extraction_complete(
+        rabbit_hole_id,
+        source_id=source_id,
+        claims=len(claims),
+        dropped=dropped,
     )
 
     return {
         "rabbit_hole_id": rabbit_hole_id,
+        "source_id": source_id,
         "claims": len(claims),
         "dropped": dropped,
     }

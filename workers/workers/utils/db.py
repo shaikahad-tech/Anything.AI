@@ -143,8 +143,6 @@ def set_rabbit_hole_status(rabbit_hole_id: str, status: str) -> None:
     engine = _get_engine()
     with engine.begin() as conn:
         conn.execute(
-            text(
-                "UPDATE rabbit_holes SET status = :status WHERE id = CAST(:rhid AS uuid)"
-            ),
+            text("UPDATE rabbit_holes SET status = :status WHERE id = CAST(:rhid AS uuid)"),
             {"status": status, "rhid": rabbit_hole_id},
         )

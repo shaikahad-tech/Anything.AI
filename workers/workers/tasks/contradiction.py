@@ -295,9 +295,7 @@ def _search(vector: list[float], rabbit_hole_id: str) -> list[tuple[dict[str, An
                 "vector": vector,
                 "limit": NEIGHBOURS_PER_SEED,
                 "with_payload": True,
-                "filter": {
-                    "must": [{"key": "rabbit_hole_id", "match": {"value": rabbit_hole_id}}]
-                },
+                "filter": {"must": [{"key": "rabbit_hole_id", "match": {"value": rabbit_hole_id}}]},
             },
         )
         resp.raise_for_status()

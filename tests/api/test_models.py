@@ -126,7 +126,9 @@ def test_source_types_default_and_validation():
         RabbitHoleCreate(topic="topic", source_types=[])
     with pytest.raises(ValidationError):
         RabbitHoleCreate(topic="topic", source_types=["tiktok"])
-    assert RabbitHoleCreate(topic="topic", source_types=["paper"]).source_types == [SourceType.PAPER]
+    assert RabbitHoleCreate(topic="topic", source_types=["paper"]).source_types == [
+        SourceType.PAPER
+    ]
 
 
 # ---------------------------------------------------------------------------
