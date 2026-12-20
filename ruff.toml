@@ -40,7 +40,7 @@ ignore = [
 ]
 
 [lint.per-file-ignores]
-"tests/**" = ["S", "DTZ", "SIM"]
+"tests/**" = ["S", "DTZ", "SIM", "C408", "B007", "RUF007", "B905"]
 "eval/**" = ["S", "DTZ"]
 "api/app/main.py" = ["S110"]        # health probe swallows by design
 "workers/workers/utils/pubsub.py" = ["S110"]  # best-effort WS fanout, now logged

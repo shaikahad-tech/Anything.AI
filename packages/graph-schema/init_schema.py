@@ -68,7 +68,7 @@ def main() -> int:
                     # before we move on and report success.
                     session.run(statement).consume()
                     print(f"  ok    {summary}")
-                except Exception as exc:  # noqa: BLE001 — report and continue
+                except Exception as exc:
                     failures += 1
                     print(f"  FAIL  {summary}\n        {exc}")
     finally:

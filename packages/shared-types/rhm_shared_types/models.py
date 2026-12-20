@@ -80,13 +80,21 @@ class SourceResponse(BaseModel):
 
     id: uuid.UUID
     url: str
-    source_type: str = SourceType.ARTICLE.value
+    source_type: SourceType = SourceType.ARTICLE
     title: str | None = None
     author: str | None = None
     published_at: datetime | None = None
     credibility_score: float | None = None
     bias_score: float | None = None
     retrieved_at: datetime | None = None
+
+    @field_validator("source_type", mode="before")
+    @classmethod
+    def _coerce_source_type(cls, v: object) -> object:
+        """Unknown stored values degrade to 'article' rather than raising mid-response."""
+        if isinstance(v, str) and v not in SourceType._value2member_map_:
+            return SourceType.ARTICLE.value
+        return v
 
 
 class CredibilityBreakdown(BaseModel):
@@ -99,7 +107,7 @@ class CredibilityBreakdown(BaseModel):
 class CredibilityResponse(BaseModel):
     source_id: uuid.UUID
     url: str
-    source_type: str
+    source_type: SourceType
     credibility_score: float | None = None
     bias_score: float | None = None
     retrieved_at: datetime | None = None
@@ -118,12 +126,20 @@ class RabbitHoleCreate(BaseModel):
         default_factory=lambda: [SourceType.ARTICLE], min_length=1
     )
 
-    @field_validator("topic")
+    @field_validator("topic", mode="before")
     @classmethod
-    def _strip_topic(cls, v: str) -> str:
-        v = v.strip()
-        if not v:
-            raise ValueError("topic must not be blank")
+    def _strip_topic(cls, v: object) -> object:
+        """
+        Strip BEFORE the length bounds are applied.
+
+        With a default-mode validator the bounds ran first, so " a " satisfied
+        min_length=2 and was then stored as the one-character topic "a".
+        """
+        if isinstance(v, str):
+            stripped = v.strip()
+            if not stripped:
+                raise ValueError("topic must not be blank")
+            return stripped
         return v
 
 

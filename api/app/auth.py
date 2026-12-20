@@ -101,6 +101,13 @@ _jwks = _JWKSCache()
 
 
 def _decode(token: str, key: dict[str, Any]) -> dict[str, Any]:
+    """
+    Verify signature, expiry, issuer and — when configured — audience.
+
+    Clerk session tokens generally carry no ``aud`` claim, so audience
+    verification is conditional; the party binding Clerk actually provides is
+    ``azp``, which is checked separately in ``_verify_authorized_party``.
+    """
     options = {"verify_aud": bool(settings.CLERK_AUDIENCE), "verify_iss": True}
     kwargs: dict[str, Any] = {
         "algorithms": ["RS256"],
@@ -110,6 +117,30 @@ def _decode(token: str, key: dict[str, Any]) -> dict[str, Any]:
     if settings.CLERK_AUDIENCE:
         kwargs["audience"] = settings.CLERK_AUDIENCE
     return jwt.decode(token, key, **kwargs)
+
+
+def _verify_authorized_party(payload: dict[str, Any]) -> None:
+    """
+    Reject tokens minted for an origin this deployment does not serve.
+
+    Clerk documents ``azp`` as the binding that stops a token issued for another
+    application on the same instance being replayed here. Without this check,
+    audience verification alone does not close that hole.
+    """
+    allowed = {o.rstrip("/") for o in settings.CORS_ORIGINS if o != "*"}
+    if not allowed:
+        return
+
+    azp = payload.get("azp")
+    if azp is None:
+        # Older tokens omit azp entirely; issuer verification still applies.
+        return
+    if str(azp).rstrip("/") not in allowed:
+        log.warning("auth.azp_rejected", azp=azp)
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Token was issued for a different application",
+        )
 
 
 async def get_current_user(
@@ -153,6 +184,7 @@ async def get_current_user(
 
     try:
         payload = _decode(token, matching)
+        _verify_authorized_party(payload)
     except (JWTError, JWKError) as exc:
         log.warning("auth.token_rejected", error=str(exc))
         raise HTTPException(
@@ -203,6 +235,7 @@ async def authenticate_websocket(token: str | None) -> AuthUser | None:
         if matching is None:
             return None
         payload = _decode(token, matching)
+        _verify_authorized_party(payload)
     except (JWTError, JWKError, HTTPException):
         return None
 
