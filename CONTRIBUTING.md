@@ -48,25 +48,35 @@ Two rules follow from this:
 
 ```bash
 make install          # once
-make test             # python -m pytest tests/ -q
-make lint             # ruff check (same flags as CI)
-make typecheck        # mypy over packages/ + api/app
+make test             # python -m pytest tests/ eval/tests -q
+make lint             # ruff check + ruff format --check (same pins and commands as CI)
+make typecheck        # mypy packages/ api/app --ignore-missing-imports
 ```
 
-All four must pass. CI runs exactly these plus `import-check`, `prompt-check` and both Docker
-builds (`.github/workflows/ci.yml`), so running them locally is not optional politeness — it's the
-same gate.
+All four must pass. CI runs exactly these plus `import-check`, `prompt-check` and both
+Docker builds (`api/` and `workers/` — not `web/`) in `.github/workflows/ci.yml`, so
+running them locally is not optional politeness — it's the same gate. The pins are
+identical in both places (`ruff==0.17.8`, `mypy==2.5.0`, `pytest==8.3.4`), and the
+`lint` target runs the same `ruff check api workers packages tests eval` plus
+`ruff format --check api workers packages tests` that the CI job runs — there are no
+command-line `--ignore` flags on either side, so "lint clean" means the same thing in
+both.
 
-- **Tests live in `tests/`** and must run with no external services: Qdrant and Neo4j are fakes
-  behind the `VectorStore` / `GraphStore` protocols. If your change needs a live database to test,
-  add a fake instead.
+- **Tests live in `tests/` and `eval/tests/`** and must run with no external services: Qdrant
+  and Neo4j are fakes behind the `VectorStore` / `GraphStore` protocols. If your change needs a
+  live database to test, add a fake instead. `make test` collects both directories; the
+  evaluation harness's own tests are not a separate gate.
 - **New prompt?** Put it in `packages/llm-prompts/rhm_llm_prompts/prompts.py` as
   `NAME_V1` (screaming snake case, version suffix), double every literal brace (`{{ }}`), and add
-  it to `__all__`. CI formats every template with all placeholders filled — a stray single brace
-  is a `KeyError` at runtime, not at import.
-- **New dependency?** Add it to `api/requirements.txt` or `workers/requirements.txt` with a pin.
-  Do not add a vendor LLM SDK: all provider access goes through `rhm_llm_client` over plain HTTP,
-  which is what keeps any OpenAI-compatible endpoint, Anthropic and local Ollama interchangeable.
+  it to `__all__` in `rhm_llm_prompts/__init__.py`. CI formats every template with all
+  placeholders filled — a stray single brace is a `KeyError` at runtime, not at import.
+  `prompts_v2.py` holds candidate revisions that no service imports yet; exporting one from
+  `__init__` is the step that puts it in the pipeline.
+- **New dependency?** Add it to `api/requirements.txt` or `workers/requirements.txt` with a pin;
+  `api/requirements.txt` is the single source of truth for the API (its `pyproject.toml` declares
+  `dependencies = []` on purpose). Do not add a vendor LLM SDK: all provider access goes through
+  `rhm_llm_client` over plain HTTP, which is what keeps any OpenAI-compatible endpoint, Anthropic
+  and local Ollama interchangeable — and what the `import-check` CI job greps for.
 - **New endpoint?** Add it to the router, to the ownership check (`get_owned_rabbit_hole` or the
   equivalent), and to the API table in `README.md`.
 
@@ -115,5 +125,6 @@ Rules:
 ## Reporting bugs
 
 Include what you ran, what you expected, what happened, and the `/health` output — it names the
-resolved LLM provider, the embedding dimension and whether Neo4j is reachable, which answers most
-"why doesn't it work" questions in one line. Never paste API keys, Clerk tokens or `.env` contents.
+resolved LLM provider, the embedding dimension and whether each subsystem is reachable
+(`checks.<name>.ok`), which answers most "why doesn't it work" questions in one line. Never
+paste API keys, Clerk tokens or `.env` contents.

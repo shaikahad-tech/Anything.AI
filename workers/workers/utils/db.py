@@ -30,6 +30,8 @@ from typing import Any
 import structlog
 from sqlalchemy import create_engine, text
 
+from workers.observability import record_rabbit_hole_status
+
 log = structlog.get_logger(__name__)
 
 SYNC_DATABASE_URL = os.environ.get(
@@ -203,6 +205,29 @@ def record_job_retry(celery_task_id: str, reason: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
+def _set_status_without_epoch(rabbit_hole_id: str, status: str, *, reopen: bool) -> bool:
+    """
+    Write the status without an epoch check, still refusing to clobber a terminal
+    state unless the caller explicitly reopens.
+
+    Used only when Redis is unreachable, so the guarantee degrades from "the
+    current run wins" to "a finished hole stays finished" — never to "anything
+    wins".
+    """
+    sql = "UPDATE rabbit_holes SET status = :status WHERE id = CAST(:rhid AS uuid)"
+    if not reopen:
+        sql += " AND status <> ALL(:terminal)"
+    sql += " RETURNING id"
+
+    engine = _get_engine()
+    with engine.begin() as conn:
+        row = conn.execute(
+            text(sql),
+            {"status": status, "rhid": rabbit_hole_id, "terminal": list(TERMINAL_STATUSES)},
+        ).first()
+    return row is not None
+
+
 def set_rabbit_hole_status(
     rabbit_hole_id: str,
     status: str,
@@ -263,12 +288,102 @@ def set_rabbit_hole_status(
             reason="terminal state is absorbing" if not reopen else "no row",
         )
         return False
+
+    # The row really moved, so the by-status gauge is now stale. This is the
+    # only place a status changes, which is why it is the only call site.
+    # ``record_rabbit_hole_status`` refreshes the gauge from Postgres when this
+    # runs in the metrics-owning parent, and is a no-op in a prefork child (a
+    # child cannot write the parent's gauge, and writing its own copy in
+    # multiprocess mode would multiply the count by the concurrency).
+    record_rabbit_hole_status(str(status))
     return True
+
+
+def count_rabbit_holes_by_status() -> dict[str, int]:
+    """
+    Current number of rabbit holes per status, straight from Postgres.
+
+    This is the source of truth for the ``rabbit_holes_total{status}`` gauge.
+    Counted, never incremented: an increment cannot express a hole *leaving* a
+    status, and a redelivered task would inflate it forever.
+
+    Runs in the metrics server's refresher thread (parent process, after the
+    prefork, so it gets its own connection pool rather than inheriting one
+    across a fork).
+    """
+    engine = _get_engine()
+    with engine.connect() as conn:
+        rows = conn.execute(
+            text("SELECT status, count(*) AS hole_count FROM rabbit_holes GROUP BY status")
+        ).all()
+    return {str(row.status): int(row.hole_count) for row in rows}
 
 
 # ---------------------------------------------------------------------------
 # Sources
 # ---------------------------------------------------------------------------
+
+
+TRACKING_PARAMS = frozenset(
+    {
+        "utm_source",
+        "utm_medium",
+        "utm_campaign",
+        "utm_term",
+        "utm_content",
+        "fbclid",
+        "gclid",
+        "mc_cid",
+        "mc_eid",
+        "ref",
+        "ref_src",
+        "source",
+    }
+)
+
+
+def normalise_url(url: str) -> str:
+    """
+    Canonical form of a crawled URL, so two spellings of one page collide on the
+    unique key instead of becoming two sources with two claim sets.
+
+    Rule: lowercase scheme and host, drop a default port, drop the fragment, drop
+    tracking query parameters, sort the rest, strip one trailing slash.
+    Over-long results are hashed, because the column is a bounded btree key.
+
+    Mirrors the SQL function ``rhm_normalise_url`` in migration 003. Keep the two
+    in step; a test compares them.
+    """
+    from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+    if not url:
+        return url
+    try:
+        parts = urlsplit(url.strip())
+    except ValueError:
+        return url
+
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").lower()
+    port = parts.port
+    if port and not ((scheme == "http" and port == 80) or (scheme == "https" and port == 443)):
+        host = f"{host}:{port}"
+
+    query = [
+        (k, v)
+        for k, v in parse_qsl(parts.query, keep_blank_values=True)
+        if k.lower() not in TRACKING_PARAMS
+    ]
+    path = parts.path or "/"
+    if path != "/" and path.endswith("/"):
+        path = path[:-1]
+
+    normalised = urlunsplit((scheme, host, path, urlencode(sorted(query)), ""))
+    if len(normalised) > 2048:
+        import hashlib
+
+        return f"rhm-overlong:{hashlib.sha256(normalised.encode()).hexdigest()}"
+    return normalised
 
 
 def insert_source(data: dict[str, Any]) -> str:
@@ -304,7 +419,7 @@ def insert_source(data: dict[str, Any]) -> str:
                 "id": data["id"],
                 "rabbit_hole_id": data["rabbit_hole_id"],
                 "url": data["url"],
-                "normalised_url": data.get("normalised_url") or data["url"],
+                "normalised_url": data.get("normalised_url") or normalise_url(data["url"]),
                 "source_type": data["source_type"],
                 "title": data.get("title"),
                 "author": data.get("author"),

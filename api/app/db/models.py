@@ -204,7 +204,10 @@ class Job(Base):
         nullable=False,
         index=True,
     )
-    celery_task_id: Mapped[str | None] = mapped_column(String(256), index=True)
+    # UNIQUE is required by `upsert_job_row`'s ON CONFLICT clause (migration 004).
+    # Without it every dispatch raised InvalidColumnReference and the orchestrator
+    # marked the hole failed.
+    celery_task_id: Mapped[str | None] = mapped_column(String(256), index=True, unique=True)
     job_type: Mapped[str] = mapped_column(String(64), nullable=False)
     status: Mapped[str] = mapped_column(
         String(32),

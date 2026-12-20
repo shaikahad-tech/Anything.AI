@@ -1,13 +1,37 @@
-# Alert rules DISABLED because their metric has no producer in this
-# deployment. Each line names the prerequisite. Move a rule into alerts.yml
-# only when that prerequisite is met.
+# Alert rules that are DISABLED because their metric has no producer in this
+# deployment. Each block names the prerequisite it is waiting on; move a rule
+# into alerts.yml only once that prerequisite is actually met, and delete the
+# comment marker as you go.
+#
+# Status after the worker metrics pass (see deploy/RUNBOOK.md § 11):
+#
+#   MOVED TO alerts.yml — now backed by the `rhm-workers` scrape job:
+#     * LlmSpendHigh / LlmSpendCritical   (llm_cost_usd_total is incremented by
+#       the LLM client's usage hook in the worker process and scraped from :9101)
+#     * RabbitHoleFailureRateHigh         (rabbit_holes_total is a gauge the
+#       worker metrics server refreshes from Postgres)
+#
+#   STILL HERE — each needs a service that is not deployed:
+#     * WorkerQueueBacklog / WorkerQueueBacklogCritical -> redis_exporter or
+#       celery-exporter, scraped as a job (celery_queue_length)
+#     * Neo4jDown / PostgresDown / QdrantDown -> the corresponding exporter or
+#       native metrics endpoint, scraped as a job
+#     * DiskSpaceLow / DiskSpaceCritical -> node-exporter scraped as a job
+#
+# The uncommented `groups:` below is empty on purpose: this file is loaded by
+# nobody (prometheus.yml's rule_files lists only alerts.yml), and it is kept as
+# valid YAML so `python -c "import yaml; yaml.safe_load(...)"` and
+# `promtool check rules` can still validate it. Everything else in this file is
+# comment, which is what "disabled" means here.
+
+groups: []
 
 # --- group: rhm-pipeline ---
 #   WorkerQueueBacklog: NEEDS a redis/celery exporter scraped as a job
 #   alert: WorkerQueueBacklog
 #   expr: 'max by (queue) (celery_queue_length{queue=~"crawl|extraction|contradiction"})
 #     > 200
-#   
+#
 #     '
 #   for: 15m
 #   labels:
@@ -19,7 +43,9 @@
 #       for 15 minutes. Crawls are slow by nature, so a burst is normal; a sustained backlog
 #       means the worker is down, wedged on a hung Playwright page, or retrying a failing
 #       source. Scale that queue (`docker compose up -d --scale worker-{{ $labels.queue
-#       }}=3` or `fly scale count`), then find the stuck task.
+#       }}=3` or `fly scale count`), then find the stuck task. NOTE the worker /metrics
+#       endpoint does NOT expose queue depth: that lives in the broker, not in the
+#       worker, so this rule still needs an exporter.
 #     runbook: deploy/RUNBOOK.md#alert-workerqueuebacklog
 #     runbook_url: deploy/RUNBOOK.md#alert-workerqueuebacklog
 
@@ -27,7 +53,7 @@
 #   alert: WorkerQueueBacklogCritical
 #   expr: 'max by (queue) (celery_queue_length{queue=~"crawl|extraction|contradiction"})
 #     > 1000
-#   
+#
 #     '
 #   for: 30m
 #   labels:
@@ -40,24 +66,6 @@
 #       the container is running at all.
 #     runbook: deploy/RUNBOOK.md#alert-workerqueuebacklog
 #     runbook_url: deploy/RUNBOOK.md#alert-workerqueuebacklog
-
-#   RabbitHoleFailureRateHigh: NEEDS set_rabbit_holes_by_status() called (e.g. from a scrape-time collector)
-#   alert: RabbitHoleFailureRateHigh
-#   expr: "(\n  sum(rabbit_holes_total{status=\"failed\"})\n  /\n  clamp_min(sum(rabbit_holes_total),\
-#     \ 1)\n) > 0.2\n"
-#   for: 30m
-#   labels:
-#     severity: warning
-#     component: pipeline
-#   annotations:
-#     summary: More than 20% of rabbit holes are in status=failed
-#     description: '{{ $value | humanizePercentage }} of rabbit holes are failed. This
-#       gauge is only populated if the API calls set_rabbit_holes_by_status() (or record_rabbit_hole());
-#       if it reads 0, that wiring is missing rather than the pipeline being healthy.
-#       When real, the cause is usually the embedding provider (no key, wrong EMBEDDING_DIM)
-#       or a crawler that returns nothing.'
-#     runbook: deploy/RUNBOOK.md#alert-rabbitholefailureratehigh
-#     runbook_url: deploy/RUNBOOK.md#alert-rabbitholefailureratehigh
 
 # --- group: rhm-datastores ---
 #   Neo4jDown: NEEDS the 'neo4j' scrape job (commented out in prometheus.yml)
@@ -88,7 +96,8 @@
 #     description: "postgres_exporter has failed to scrape for 3 minutes. Rabbit holes,\
 #       \ jobs and billing rows are unavailable; the API will 5xx on any write. Check\
 #       \ `pg_isready`, the postgres_data volume, and disk space \u2014 a full volume\
-#       \ makes Postgres panic rather than degrade."
+#       \ makes Postgres panic rather than degrade. The worker rabbit_holes_total gauge\
+#       \ will also go stale, since it is read from this database."
 #     runbook: deploy/RUNBOOK.md#alert-postgresdown
 #     runbook_url: deploy/RUNBOOK.md#alert-postgresdown
 
@@ -143,37 +152,3 @@
 #       before checking that neo4j_logs has room.
 #     runbook: deploy/RUNBOOK.md#alert-diskspacelow
 #     runbook_url: deploy/RUNBOOK.md#alert-diskspacelow
-
-# --- group: rhm-llm ---
-#   LlmSpendHigh: NEEDS record_llm_cost() called from the LLM client, plus a worker /metrics endpoint
-#   alert: LlmSpendHigh
-#   expr: sum(increase(llm_cost_usd_total[1h])) > 25
-#   for: 10m
-#   labels:
-#     severity: warning
-#     component: llm
-#   annotations:
-#     summary: LLM spend is ${{ $value | printf "%.2f" }}/hour
-#     description: "Spend over the last hour passed $25. At this rate the monthly bill\
-#       \ is ~$18k. Compare against MAX_COST_PER_RABBIT_HOLE (default $2.00) and check\
-#       \ which model is driving it \u2014 break the metric down by model: sum by (model)\
-#       \ (increase(llm_cost_usd_total[1h])). A runaway contradiction run on claude-sonnet\
-#       \ is the usual cause."
-#     runbook: deploy/RUNBOOK.md#alert-llmspendhigh
-#     runbook_url: deploy/RUNBOOK.md#alert-llmspendhigh
-
-#   LlmSpendCritical: NEEDS record_llm_cost() called from the LLM client, plus a worker /metrics endpoint
-#   alert: LlmSpendCritical
-#   expr: sum(increase(llm_cost_usd_total[24h])) > 200
-#   for: 30m
-#   labels:
-#     severity: critical
-#     component: llm
-#   annotations:
-#     summary: LLM spend is ${{ $value | printf "%.2f" }} in 24h
-#     description: "Daily spend above $200. Either the token budget enforcement is not\
-#       \ wired (MAX_COST_PER_RABBIT_HOLE is a setting, not a guard \u2014 the caller\
-#       \ must check it), or a retry loop is re-running extraction. Consider rotating\
-#       \ the provider key to stop the bleed while you investigate."
-#     runbook: deploy/RUNBOOK.md#alert-llmspendhigh
-#     runbook_url: deploy/RUNBOOK.md#alert-llmspendhigh

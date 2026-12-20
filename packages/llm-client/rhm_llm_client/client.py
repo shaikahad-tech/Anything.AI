@@ -19,6 +19,7 @@ import asyncio
 import json
 import os
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -89,6 +90,56 @@ class Completion:
     cost_usd: float = 0.0
     latency_ms: int = 0
     raw: dict[str, Any] = field(default_factory=dict)
+    #: Which provider served the call (anthropic/openai/ollama). Reported so a
+    #: usage hook can label metrics without re-resolving the configuration,
+    #: which can change under it (a key rotation, a failover).
+    provider: str = ""
+
+
+# ---------------------------------------------------------------------------
+# Usage hook
+# ---------------------------------------------------------------------------
+#
+# Telemetry is deliberately *not* a dependency of this package: it has no
+# prometheus_client import and no idea who is listening. Callers that want to
+# observe spend install a callback; the workers point it at
+# ``workers.observability.record_llm_completion``. A hook that raises is logged
+# and swallowed — accounting must never fail a completion that already cost
+# money.
+
+UsageHook = Callable[[Completion], None]
+
+_usage_hook: UsageHook | None = None
+
+
+def set_usage_hook(hook: UsageHook | None) -> None:
+    """
+    Install the process-wide callback invoked after every successful completion.
+
+    ``None`` removes it. Per-client hooks passed to ``ChatClient``/``SyncChatClient``
+    take precedence over this one.
+    """
+    global _usage_hook
+    _usage_hook = hook
+
+
+def get_usage_hook() -> UsageHook | None:
+    """The currently installed process-wide usage hook, if any."""
+    return _usage_hook
+
+
+def _emit_usage(completion: Completion, hook: UsageHook | None = None) -> None:
+    """Invoke the usage hook (client-level first, then process-wide), never raising."""
+    for candidate in (hook, _usage_hook):
+        if candidate is None:
+            continue
+        try:
+            candidate(completion)
+        except Exception:
+            log.warning("llm.usage_hook_failed", model=completion.model, exc_info=True)
+        # Only the first non-None hook runs: a client-level hook is an explicit
+        # override, not an addition.
+        return
 
 
 # ---------------------------------------------------------------------------
@@ -234,9 +285,11 @@ class ChatClient:
         self,
         timeout: float = 120.0,
         max_retries: int = 3,
+        usage_hook: UsageHook | None = None,
     ) -> None:
         self._timeout = timeout
         self._max_retries = max_retries
+        self._usage_hook = usage_hook
 
     async def complete(
         self,
@@ -300,7 +353,7 @@ class ChatClient:
             cost_usd=round(cost, 6),
             latency_ms=latency,
         )
-        return Completion(
+        completion = Completion(
             text=text,
             model=model,
             input_tokens=in_tok,
@@ -308,7 +361,10 @@ class ChatClient:
             cost_usd=cost,
             latency_ms=latency,
             raw=data,
+            provider=provider,
         )
+        _emit_usage(completion, self._usage_hook)
+        return completion
 
     @staticmethod
     def _parse_chat(provider: str, data: dict[str, Any]) -> tuple[str, int, int]:
@@ -489,8 +545,8 @@ class EmbeddingClient:
 class SyncChatClient:
     """Blocking wrapper so Celery tasks do not have to manage an event loop."""
 
-    def __init__(self) -> None:
-        self._async = ChatClient()
+    def __init__(self, usage_hook: UsageHook | None = None) -> None:
+        self._async = ChatClient(usage_hook=usage_hook)
 
     def complete(self, **kwargs: Any) -> Completion:
         return asyncio.run(self._async.complete(**kwargs))
@@ -551,9 +607,12 @@ __all__ = [
     "LLMNotConfigured",
     "SyncChatClient",
     "SyncEmbeddingClient",
+    "UsageHook",
     "describe",
     "embedding_dimension",
     "embedding_model",
     "fast_model",
+    "get_usage_hook",
     "quality_model",
+    "set_usage_hook",
 ]

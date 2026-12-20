@@ -1,5 +1,5 @@
 {
-  "__comment": "Provisioned from infra/grafana/dashboards/rhm-overview.json. Edit the file, not the UI: allowUiUpdates is false. Metric names match api/app/metrics.py.",
+  "__comment": "Provisioned from infra/grafana/dashboards/rhm-overview.json. Edit the file, not the UI: allowUiUpdates is false. Metric names match api/app/metrics.py (job=\"rhm-api\") and workers/workers/observability.py (job=\"rhm-workers\"); every expression here is backed by one of those two scrape jobs.",
   "annotations": {
     "list": [
       {
@@ -16,7 +16,7 @@
       }
     ]
   },
-  "description": "Rabbit Hole Mapper — API health, ingestion pipeline and LLM spend. Operational guide: deploy/RUNBOOK.md.",
+  "description": "Rabbit Hole Mapper — API health, ingestion pipeline and LLM spend. API panels read job=\"rhm-api\"; pipeline and LLM panels read job=\"rhm-workers\" (the Celery workers' /metrics on :9101). Operational guide: deploy/RUNBOOK.md § 9 and § 11.",
   "editable": true,
   "fiscalYearStartMonth": 0,
   "graphTooltip": 1,
@@ -321,7 +321,7 @@
       "id": 6,
       "type": "timeseries",
       "title": "Rabbit holes by status",
-      "description": "rabbit_holes_total, a gauge by status. Populated only when the API calls set_rabbit_holes_by_status() (e.g. after a create or a periodic recount); if every line is missing, that wiring is absent rather than there being no rabbit holes.",
+      "description": "Current rabbit holes per status. A gauge written by the worker metrics server (workers/workers/metrics_server.py), which re-reads the counts from Postgres every WORKER_METRICS_REFRESH_SECONDS (default 15s). An empty panel means the worker metrics server is not running — not that there are no rabbit holes.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -340,7 +340,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "rabbit_holes_total{job=\"rhm-api\"}",
+          "expr": "rabbit_holes_total{job=\"rhm-workers\"}",
           "instant": false,
           "legendFormat": "{{status}}",
           "range": true,
@@ -417,7 +417,7 @@
       "id": 7,
       "type": "stat",
       "title": "Claims ingested (1h)",
-      "description": "claims_total increase over one hour. Claims are written by the extraction worker, so this panel only moves if the worker also exports this metric (see deploy/RUNBOOK.md § 11 (Worker metrics)) — the API-side counter covers API-initiated writes only.",
+      "description": "Claims written to the graph in the last hour. Counted by the extraction worker at the Neo4j write (MERGE is idempotent, so a redelivered task re-counts the same claims). Zero while the extraction queue is busy means the worker is failing, not that sources are empty.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -436,7 +436,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum(increase(claims_total{job=\"rhm-api\"}[1h]))",
+          "expr": "sum(increase(claims_total{job=\"rhm-workers\"}[1h]))",
           "instant": false,
           "legendFormat": "claims",
           "range": true,
@@ -485,7 +485,7 @@
       "id": 8,
       "type": "stat",
       "title": "Contradictions found (1h)",
-      "description": "contradictions_total increase over one hour — CONTRADICTS edges written by the contradiction queue. A drop to zero while the queue is non-empty means the worker is failing, not that sources suddenly agree.",
+      "description": "CONTRADICTS edges written in the last hour, counted by the contradiction worker. Zero while that queue is non-empty means the adjudicator is failing, not that sources agree.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -504,7 +504,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum(increase(contradictions_total{job=\"rhm-api\"}[1h]))",
+          "expr": "sum(increase(contradictions_total{job=\"rhm-workers\"}[1h]))",
           "instant": false,
           "legendFormat": "contradictions",
           "range": true,
@@ -642,7 +642,7 @@
       "id": 11,
       "type": "timeseries",
       "title": "Tokens / min by model",
-      "description": "llm_tokens_total rate, multiplied to a per-minute figure, split by model and kind (prompt vs completion). A prompt:completion ratio far above the usual 3:1 suggests oversized RAG context or a retry loop re-sending the same evidence.",
+      "description": "Tokens per minute by model and kind, from the LLM client's usage hook in the worker process. A prompt:completion ratio far above ~3:1 means oversized RAG context or a retry loop.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -661,7 +661,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum by (model, kind) (rate(llm_tokens_total{job=\"rhm-api\"}[$__rate_interval])) * 60",
+          "expr": "sum by (model, kind) (rate(llm_tokens_total{job=\"rhm-workers\"}[$__rate_interval])) * 60",
           "instant": false,
           "legendFormat": "{{model}} · {{kind}}",
           "range": true,
@@ -738,7 +738,7 @@
       "id": 12,
       "type": "stat",
       "title": "Cumulative LLM spend",
-      "description": "sum(llm_cost_usd_total) since the API process started. This is a process counter, so it resets when the container restarts — use the 24h panel for the figure that survives restarts.",
+      "description": "Cumulative estimated spend since the worker started. This is a process counter: it resets when the worker restarts, and it does not survive a redeploy. Use the 24h panel for the figure that matters.",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -757,7 +757,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum(llm_cost_usd_total{job=\"rhm-api\"})",
+          "expr": "sum(llm_cost_usd_total{job=\"rhm-workers\"})",
           "instant": false,
           "legendFormat": "cumulative USD",
           "range": true,
@@ -806,7 +806,7 @@
       "id": 13,
       "type": "stat",
       "title": "LLM spend last 24h",
-      "description": "increase(llm_cost_usd_total[24h]) — survives restarts because Prometheus holds the history. Above $200/day fires LlmSpendCritical; compare against MAX_COST_PER_RABBIT_HOLE ($2.00 default).",
+      "description": "Estimated spend over the last 24h, which survives a restart because Prometheus holds the history. Alert threshold: $200/day (LlmSpendCritical).",
       "datasource": {
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
@@ -825,7 +825,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "editorMode": "code",
-          "expr": "sum(increase(llm_cost_usd_total{job=\"rhm-api\"}[24h]))",
+          "expr": "sum(increase(llm_cost_usd_total{job=\"rhm-workers\"}[24h]))",
           "instant": false,
           "legendFormat": "USD / 24h",
           "range": true,
@@ -979,10 +979,11 @@
   "refresh": "30s",
   "schemaVersion": 39,
   "tags": [
-    "rabbit-hole-mapper",
     "api",
+    "llm",
     "pipeline",
-    "llm"
+    "rabbit-hole-mapper",
+    "workers"
   ],
   "templating": {
     "list": [

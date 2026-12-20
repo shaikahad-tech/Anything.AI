@@ -613,6 +613,59 @@ def _hole_has_no_running_jobs(rabbit_hole_id: str) -> bool:
 @worker_ready.connect
 def on_ready(sender: Any, **kwargs: Any) -> None:
     log.info("celery.worker.ready", hostname=getattr(sender, "hostname", "unknown"))
+    _start_worker_metrics(sender)
+
+
+def _start_worker_metrics(sender: Any = None) -> bool:
+    """
+    Serve the worker's Prometheus metrics on ``WORKER_METRICS_PORT`` (default 9101).
+
+    Called from ``worker_ready``, which fires **once, in the parent process**,
+    after the prefork pool is up. That placement is the whole design:
+
+    * a ``@worker_init``/import-time hook would run in every child as well, and
+      five processes each trying to bind 9101 means four of them log a bind
+      error;
+    * a per-child counter would be invisible to the parent and to any other
+      child, so with ``--concurrency 4`` a scrape would report one quarter of the
+      work (and a different quarter each time);
+    * the parent is the one long-lived process, and in
+      ``PROMETHEUS_MULTIPROC_DIR`` mode the files it writes are the same ones the
+      children write to, so the scrape merges all of them.
+
+    Guarded end to end: a missing ``prometheus_client`` or a port already in use
+    degrades to "no metrics", never to "worker refuses to start".
+    """
+    try:
+        from workers.metrics_server import start_metrics_server
+    except Exception:  # pragma: no cover - import guard
+        log.warning(
+            "celery.metrics_unavailable",
+            reason="workers.metrics_server could not be imported; /metrics will not be served",
+            exc_info=True,
+        )
+        return False
+
+    try:
+        started = start_metrics_server()
+    except Exception:  # pragma: no cover - start_metrics_server is itself guarded
+        log.exception("celery.metrics_start_failed")
+        return False
+
+    if started:
+        log.info(
+            "celery.metrics_serving",
+            hostname=getattr(sender, "hostname", "unknown"),
+            port=os.environ.get("WORKER_METRICS_PORT", "9101"),
+            multiprocess_dir=os.environ.get("PROMETHEUS_MULTIPROC_DIR") or None,
+        )
+    else:
+        log.warning(
+            "celery.metrics_not_serving",
+            hostname=getattr(sender, "hostname", "unknown"),
+            action="worker continues; worker-side dashboard panels will stay empty",
+        )
+    return started
 
 
 def _hole_id_from_task_kwargs(task_name: str, kwargs: dict[str, Any] | None) -> str | None:

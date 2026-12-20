@@ -7,8 +7,10 @@
 > made opt-in. **The numbers below were re-measured on the shipped configuration**
 > and supersede any figure in the body.
 
-Run: `cd eval && python eval/run_eval.py` — 42 questions, 22 (52%) phrased
-without their target claim's distinctive vocabulary.
+Run it from the repository root: `python eval/run_eval.py` — 42 questions, 22 (52%)
+phrased without their target claim's distinctive vocabulary. (`cd eval && python
+run_eval.py` also works; `cd eval && python eval/run_eval.py` does not — there is no
+`eval/` directory inside `eval/`.)
 
 | metric | shipped (graph arm OFF) | graph arm ON (`RHM_GRAPH_ARM=1`) | floor |
 |---|---|---|---|
@@ -62,6 +64,17 @@ subject of §2.
 | no-rerank ablation | 0.6944 | 1.0000 | 1.0000 | 0.8611 | 0.8922 |
 | **trivial term-overlap sort** | **0.4861** | **0.7361** | **0.8333** | **0.6321** | **0.6816** |
 
+> **This table predates the retrieval rewrite** described in the supersession notice at
+> the top of this file (the rerank became an additive shift in fused-score units and
+> the graph arm became opt-in). It is kept for the historical record and is **not**
+> current: the authoritative figures are the shipped table at the top of this file and
+> the live output of `python eval/run_eval.py --all`, which on this checkout reports
+> full-hybrid 0.8056 / 0.9861 / 1.0000 / 0.9213 / 0.9344, `no-lexical` 0.7361 / 0.9861 /
+> 1.0000 / 0.8750 / 0.9053, `no-graph` and `no-rerank` identical to full-hybrid on every
+> metric, and the term-overlap control unchanged at 0.4861 / 0.7361 / 0.8333 / 0.6321 /
+> 0.6816. Re-measuring the rows below is the eval owner's call; they are not edited here
+> because they are measurement records, not prose.
+
 - The golden set was rebuilt: 42 questions over 65 claims in 3 topics, **22 of them (52%) phrased
   without their target claim's distinctive vocabulary** (§2).
 - The dense arm is no longer a bag-of-words hash. It is a latent semantic space fitted on the
@@ -70,9 +83,13 @@ subject of §2.
   metrics and floors and **fails the evaluation if the ranker clears them** (§4). On this set the
   ranker is 21–33 points below every ranking floor.
 - Two ablation results are worth reading before the headline: **the graph arm contributes nothing
-  measurable**, and **the rerank is what does the discriminating work** (§5).
+  measurable** (it is off by default), and — on the current code — **the rerank does not change
+  the top-10 on this corpus either**: `--all` reports `no-rerank` identical to full-hybrid, and
+  `--diagnostics` reports a mean rerank multiplier of `1.0000`. The earlier claim that the rerank
+  "does the discriminating work" described the multiplicative rerank that has since been replaced
+  (§5, §6).
 
-Reproduce:
+Reproduce (from the repository root):
 
 ```bash
 python eval/run_eval.py                          # table + gate
@@ -277,20 +294,40 @@ nDCG@10                     0.9467       0.9479       0.9439       0.8922       
 citation precision          0.5192       0.5192       0.6346       0.5192           0.5435
 ```
 
-Read this honestly:
+Read this honestly. **The table above is the pre-rewrite measurement** (see the note under
+§0); the numbered points below state what the *current* code measures, quoted from
+`python eval/run_eval.py --all` on this checkout:
 
-1. **The rerank is doing the discriminating work.** Removing it costs 12.5 points of recall@1 and
-   7.9 of MRR. The multiplier is what prefers the authoritative claim over the better-matching
-   near-duplicate (the q01 device), and what lifts well-covered claims.
-2. **The lexical arm adds ~1.4 points of recall@3/@5 and nothing at rank 1.** That is a small
-   contribution, not the "hybrid" story the previous report told.
-3. **The graph arm adds nothing measurable, and costs citation precision** (0.5192 → 0.6346 when it
-   is removed). Its neighbours are relatedness, not relevance. At `ARM_WEIGHTS["graph"] = 0.2` it
-   can no longer reorder the head of the list, which is the improvement; whether it earns its place
-   at all is not demonstrated by this evaluation. Reported, not resolved.
-4. **The margin over the control comes almost entirely from the dense arm.** Compare `no-lexical`
-   (0.8194) with the control (0.4861): the latent space is what a term-overlap ranker cannot
-   imitate.
+```
+metric                    full-hybrid       no-lexical         no-graph        no-rerank  control:overlap   floor
+recall@1                       0.8056           0.7361           0.8056           0.8056           0.4861   >= 0.70
+recall@3                       0.9722           0.9722           0.9722           0.9722           0.6806   >= 0.85
+recall@5                       0.9861           0.9861           0.9861           0.9861           0.7361   >= 0.90
+recall@10                      1.0000           1.0000           1.0000           1.0000           0.8333   >= 0.95
+MRR                            0.9213           0.8750           0.9213           0.9213           0.6321   >= 0.80
+nDCG@10                        0.9344           0.9053           0.9344           0.9344           0.6816   >= 0.80
+citation precision             0.6346           0.6346           0.6346           0.6346           0.5435   >= 0.45
+```
+
+1. **The rerank no longer does discriminating work on this corpus.** Removing it changes no
+   metric: `no-rerank` is identical to full-hybrid in every column, and `--diagnostics` reports
+   a mean multiplier of `1.0000`. That is consistent with the current implementation —
+   `retrieval.rerank` adds `RERANK_WEIGHT * step * bonus` in fused-score units (a tie-breaker
+   inside one rank band), it does not multiply the fused score as the previous report described.
+   The earlier "12.5 points of recall@1" claim measured the multiplicative version and is no
+   longer reproducible; treat the rerank's contribution here as **unmeasured**.
+2. **The lexical arm is what carries recall@1 on this set.** Withholding it costs 6.9 points of
+   recall@1 (0.8056 → 0.7361), 4.6 of MRR and 2.9 of nDCG@10, while recall@3/@5/@10 are
+   unchanged. That is the opposite of what the previous version of this section claimed.
+3. **The graph arm is off by default and adds nothing measurable when toggled.** `no-graph`
+   equals full-hybrid in every column, because `GRAPH_ARM_ENABLED` is `False` unless
+   `RHM_GRAPH_ARM=1`. The earlier claim that removing it *improved* citation precision
+   (0.5192 → 0.6346) is not reproducible: both configurations measure 0.6346. Whether the arm
+   earns its place at `ARM_WEIGHTS["graph"] = 0.2` remains undemonstrated — see the shipped
+   table at the top of this file for the graph-arm-on comparison.
+4. **The margin over the control comes from the dense arm.** Compare `no-lexical` (0.7361) with
+   the control (0.4861): the latent space is what a term-overlap ranker cannot imitate, and the
+   lexical arm's contribution is on top of that.
 
 These are properties of this corpus and this surrogate. A corpus with a different mix of
 near-duplicates and distractors would move them.
@@ -304,8 +341,8 @@ built from the production helpers (`_query_terms`, `_term_coverage`, `RERANK_WEI
 re-implementing them, because the previous version re-implemented an **older additive bonus** with
 a different tokeniser — and subtracting a bonus that production no longer applied produced
 impossible **negative RRF scores**. RRF is a sum of `weight / (k + rank)` terms and is strictly
-positive; the function now recovers the pre-rerank score by *dividing out* the multiplier it
-computed from production code, and asserts positivity:
+positive; the current helper reports the additive shift directly (`rerank_delta`) and keeps the
+legacy multiplier decomposition only for compatibility, asserting positivity either way:
 
 ```python
 rrf = claim.fused_score / multiplier
@@ -318,27 +355,35 @@ lies in `[1, 1 + RERANK_WEIGHT]`, and the multiplier reproduces `rerank`'s effec
 `fused_score` exactly.
 
 The output also reports the lexical arm's selectivity and the per-arm provenance of the top-10
-slots (which arm found each claim, and how many of those slots were relevant). Measured now:
+slots (which arm found each claim, and how many of those slots were relevant). Measured now
+(`python eval/run_eval.py --diagnostics`, graph arm off):
 
 ```
-  mean pre-rerank RRF score        : 0.015693
-  mean multiplier                  : 1.1652      (headroom 1.00 .. 1.35)
-  RRF scores <= 0                  : 0
-  lexical arm selectivity          : 159/347 returned rows (46%) match at most one query term
+  mean pre-rerank RRF score      : 0.020756
+  mean lexical overlap (0.5*w)     : 0.2168
+  mean credibility (0.3*c)         : 0.1441
+  mean extractor confidence (0.2*c): 0.0695
+  mean rerank bonus (pre-clamp)  : 0.4304
+  mean multiplier                : 1.0000
+  multiplier headroom            : 1.00 .. 1.35   (a tie-breaker cannot override fusion by more than this)
+  RRF scores <= 0                : 0   (RRF is a sum of positive terms; must be zero)
 
+Lexical arm selectivity: 159/347 returned rows (46%) match at most one query term
+
+Top-10 slot provenance (full-hybrid)
   found by                 slots   relevant   precision
-  graph                      66          0        0.00
-  dense+lexical              65         27        0.42
-  dense                      59         13        0.22
-  lexical                    13          0        0.00
-  dense+graph                 2          1        0.50
-  graph+lexical               1          0        0.00
+  dense                      75         17        0.23
+  dense+lexical              51         24        0.47
+  lexical                     5          0        0.00
 ```
 
-The provenance table is the quantitative version of §5 item 3: **the graph arm occupies 66 of the
-top-10 slots and contributes zero relevant ones**, while claims found by both dense and lexical are
-relevant 42% of the time. The lexical arm on its own contributes 13 slots and no relevant claims,
-which is the R1/R5/R6 defect (single-common-word matches) showing up as a number.
+The provenance table is the quantitative version of §5 item 3. With the graph arm off there is no
+`graph` row at all — the arm contributes no slots because it does not run — and the earlier
+figure of "66 slots, 0 relevant" described the configuration where it was always on. What the
+current table shows is that claims found by **both** dense and lexical are relevant 47% of the
+time, while the lexical arm on its own contributes 5 slots and no relevant claims — the
+single-common-word match problem showing up as a number. The `mean multiplier` of `1.0000` is the
+same fact as §5 item 1: the additive rerank is not moving the head of the list on this corpus.
 
 ---
 

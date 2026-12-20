@@ -183,6 +183,19 @@ services:
       QDRANT_URL: http://qdrant:6333
       QDRANT_API_KEY: ${QDRANT_API_KEY:?QDRANT_API_KEY must be set}
       S3_ENDPOINT: http://minio:9000
+      # ── Worker metrics (deploy/RUNBOOK.md § 11) ─────────────────────────────
+      # PROMETHEUS_MULTIPROC_DIR must be set before prometheus_client is
+      # imported, and must be local to THIS container: it is how the prefork
+      # children's counters are merged into one scrape. /tmp is wiped with the
+      # container, which is what you want for counters.
+      PROMETHEUS_MULTIPROC_DIR: /tmp/rhm-prometheus
+      WORKER_METRICS_PORT: "9101"
+    ports:
+      # Loopback-only, for `curl localhost:9101/metrics` during development.
+      # Prometheus scrapes the container port over the compose network; the
+      # host ports differ because every worker listens on 9101 in its own
+      # network namespace.
+      - "127.0.0.1:9101:9101"
     command: celery -A workers.celery_app worker -Q crawl -c 4 --loglevel=info
     depends_on:
       redis:
@@ -213,6 +226,19 @@ services:
       QDRANT_URL: http://qdrant:6333
       QDRANT_API_KEY: ${QDRANT_API_KEY:?QDRANT_API_KEY must be set}
       S3_ENDPOINT: http://minio:9000
+      # ── Worker metrics (deploy/RUNBOOK.md § 11) ─────────────────────────────
+      # PROMETHEUS_MULTIPROC_DIR must be set before prometheus_client is
+      # imported, and must be local to THIS container: it is how the prefork
+      # children's counters are merged into one scrape. /tmp is wiped with the
+      # container, which is what you want for counters.
+      PROMETHEUS_MULTIPROC_DIR: /tmp/rhm-prometheus
+      WORKER_METRICS_PORT: "9101"
+    ports:
+      # Loopback-only, for `curl localhost:9102/metrics` during development.
+      # Prometheus scrapes the container port over the compose network; the
+      # host ports differ because every worker listens on 9101 in its own
+      # network namespace.
+      - "127.0.0.1:9102:9101"
     command: celery -A workers.celery_app worker -Q extraction -c 2 --loglevel=info
     depends_on:
       redis:
@@ -247,6 +273,19 @@ services:
       # s3.py refuses to fall back to localhost now that M3 is fixed, so this
       # queue must be told the endpoint even though it rarely writes blobs.
       S3_ENDPOINT: http://minio:9000
+      # ── Worker metrics (deploy/RUNBOOK.md § 11) ─────────────────────────────
+      # PROMETHEUS_MULTIPROC_DIR must be set before prometheus_client is
+      # imported, and must be local to THIS container: it is how the prefork
+      # children's counters are merged into one scrape. /tmp is wiped with the
+      # container, which is what you want for counters.
+      PROMETHEUS_MULTIPROC_DIR: /tmp/rhm-prometheus
+      WORKER_METRICS_PORT: "9101"
+    ports:
+      # Loopback-only, for `curl localhost:9103/metrics` during development.
+      # Prometheus scrapes the container port over the compose network; the
+      # host ports differ because every worker listens on 9101 in its own
+      # network namespace.
+      - "127.0.0.1:9103:9101"
     command: celery -A workers.celery_app worker -Q contradiction -c 2 --loglevel=info
     depends_on:
       redis:

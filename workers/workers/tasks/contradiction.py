@@ -61,6 +61,7 @@ from tenacity import (
 from rhm_llm_client import LLMError, SyncChatClient, quality_model
 from rhm_llm_prompts import CONTRADICTION_ADJUDICATION_V1
 from workers.celery_app import app
+from workers.observability import record_contradictions
 from workers.pipeline import heartbeat
 from workers.utils.pubsub import publish_ws
 from workers.utils.vector import COLLECTION_NAME, QDRANT_URL, _headers
@@ -438,6 +439,11 @@ def _write_verdict(
                     "model": model,
                 },
             )
+            # contradictions_total — counted here, at the write, so the metric
+            # means "CONTRADICTS edges written" rather than "pairs the model
+            # called a contradiction" (a verdict below MIN_CONTRADICTION_CONFIDENCE
+            # reaches the CHECKED edge below but never this branch).
+            record_contradictions()
         session.run(
             """
             MATCH (a:Claim {id: $a_id, rabbit_hole_id: $rid})-[c:CHECKED]->(b:Claim {id: $b_id})

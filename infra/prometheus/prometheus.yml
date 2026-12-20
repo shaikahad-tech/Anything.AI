@@ -8,8 +8,9 @@
 # Prometheus metrics there). It is left untouched by request; this file is the
 # one that is actually mounted.
 #
-# Job names here are referenced by name in alerts.yml (up{job="rhm-api"} and
-# friends). Rename a job and the matching alert silently stops firing.
+# Job names here are referenced by name in alerts.yml (up{job="rhm-api"},
+# up{job="rhm-workers"} and friends). Rename a job and the matching alert
+# silently stops firing.
 
 global:
   # Short by default because this file is also used for local compose runs
@@ -44,6 +45,47 @@ scrape_configs:
           service: api
           component: gateway
 
+  # ── The Celery workers ─────────────────────────────────────────────────────
+  # Every worker process serves /metrics on WORKER_METRICS_PORT (default 9101)
+  # from a daemon thread started in the Celery `worker_ready` signal — see
+  # workers/workers/metrics_server.py. These are the only producers of
+  # claims_total, contradictions_total, llm_tokens_total, llm_cost_usd_total
+  # and rabbit_holes_total, so the pipeline and LLM dashboard rows depend on
+  # this job existing.
+  #
+  # One job with three static_configs (rather than three jobs) so a single
+  # `job="rhm-workers"` selector covers every queue. The `queue` label is what
+  # tells the targets apart in a graph; `service` matches the compose service
+  # name. Scale a queue with `--scale worker-extraction=3` and the extra
+  # replicas share this target list's hostname — docker's DNS round-robins, so
+  # add a target per replica, or (better) scrape a per-replica address.
+  #
+  # Note on multiprocess mode: each worker sets PROMETHEUS_MULTIPROC_DIR and its
+  # own parent process merges the prefork children's counters before answering,
+  # so a scrape of one target is the whole worker's total. Summing across
+  # targets is still correct (`sum(rate(...))`), because each target is a
+  # distinct process tree.
+  - job_name: rhm-workers
+    metrics_path: /metrics
+    scrape_interval: 15s
+    scrape_timeout: 5s
+    static_configs:
+      - targets: ["worker-crawler:9101"]
+        labels:
+          service: worker-crawler
+          queue: crawl
+          component: worker
+      - targets: ["worker-extraction:9101"]
+        labels:
+          service: worker-extraction
+          queue: extraction
+          component: worker
+      - targets: ["worker-contradiction:9101"]
+        labels:
+          service: worker-contradiction
+          queue: contradiction
+          component: worker
+
   # ── Prometheus scraping itself ────────────────────────────────────────────
   # Gives you prometheus_tsdb_head_series, scrape_duration_seconds and
   # rule-evaluation health, which is how you debug "why is the dashboard empty".
@@ -57,10 +99,12 @@ scrape_configs:
 
   # ── Optional infrastructure targets ───────────────────────────────────────
   # Uncomment only together with the corresponding exporter service in
-  # docker-compose.prod.yml. The alerts in alerts.yml that reference these jobs
-  # (Neo4jDown, PostgresDown, QdrantDown, WorkerQueueBacklog, DiskSpaceLow) are
-  # inert until the job exists — Prometheus treats a missing job as "no data",
-  # not as "down", so nothing fires and nothing errors.
+  # docker-compose.prod.yml. The alerts still listed in alerts.todo.yml that
+  # reference these jobs (Neo4jDown, PostgresDown, QdrantDown,
+  # WorkerQueueBacklog, DiskSpaceLow) are inert until the job exists — Prometheus
+  # treats a missing job as "no data", not as "down", so nothing fires and
+  # nothing errors. They are kept in the todo file rather than here so the
+  # configuration does not claim coverage it does not have.
   #
   # - job_name: node                      # DiskSpaceLow, host CPU/memory
   #   static_configs:

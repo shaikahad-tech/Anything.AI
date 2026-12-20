@@ -4,9 +4,9 @@ Everything an on-call engineer needs for this stack: how to deploy it, roll it,
 scale it, rotate its keys, back it up, and what to do when a page fires.
 
 Written against the real repository layout (`api/`, `workers/`, `packages/`,
-`web/`, `extension/`, `infra/`, `docs/`, `tests/`) — the layout in
-`docs/ARCHITECTURE.md` still describes an older `apps/` tree; the flat tree is
-what builds.
+`web/`, `extension/`, `infra/`, `deploy/`, `scripts/`, `eval/`, `docs/`,
+`tests/`) — the flat tree, which is what builds and what `docs/ARCHITECTURE.md`
+now documents.
 
 ---
 
@@ -24,8 +24,18 @@ what builds.
 | Redis | `redis` | `redis:7-alpine` | 6379 | Broker + result backend gone: nothing is queued |
 | Qdrant | `qdrant` | `qdrant/qdrant:v1.12.4` | 6333 / 6334 | Retrieval empty → chat answers "no evidence" |
 | MinIO | `minio` | `minio/minio` | 9000 / 9001 | Raw blobs 404; exports fail |
-| Prometheus | `prometheus` | `prom/prometheus:v2.55.1` | 9090 | No metrics, no alerts |
-| Grafana | `grafana` | `grafana/grafana:11.3.0` | 3000 (published 3001) | No dashboards |
+| Prometheus | `prometheus` (**prod compose only**) | `prom/prometheus:v2.55.1` | 9090 | No metrics, no alerts |
+| Grafana | `grafana` (**prod compose only**) | `grafana/grafana:11.3.0` | 3000 (published 3001) | No dashboards |
+
+`infra/docker/docker-compose.yml` (the dev file) has no `prometheus` or `grafana`
+service at all; they exist only in `docker-compose.prod.yml`. Every other row is
+in both files.
+
+Port publishing differs per service. The datastores are bound to `127.0.0.1` in
+the dev file and stay that way in the prod override, but the API and the web
+container are published on **all** interfaces (`8000:8000`, `3000:80`) in both
+files. Put a proxy in front, or add `ports: !reset []` per service, before
+exposing a host to the internet.
 
 Queues are **crawl**, **extraction**, **contradiction**. One worker service per
 queue — never collapse them, or a slow crawl blocks contradiction adjudication.
@@ -46,7 +56,8 @@ credential defaults.
 ## 2. Before you deploy anything
 
 `api/app/config.py` refuses to start when `ENVIRONMENT=production` and any of
-these is true. Get them right before the first deploy, not after:
+these is true. Get them right before the first deploy, not after —
+`_production_guards` rejects exactly nine conditions:
 
 | Check | Fix |
 |---|---|
@@ -55,10 +66,20 @@ these is true. Get them right before the first deploy, not after:
 | `CLERK_SECRET_KEY` empty | set it (Clerk dashboard → API keys) |
 | `CLERK_ISSUER` empty | set it (e.g. `https://your-app.clerk.accounts.dev`) |
 | `CORS_ORIGINS` contains `*` | list the real origins: `["https://app.example.com"]` |
+| `CORS_ORIGINS` has no non-blank origin | same |
+| `REQUIRE_TOKEN_AZP=false` | leave it `true`; it binds the token to an allowed origin |
+| `NEO4J_PASSWORD` still `rabbitholepass` | set a real password |
+| `S3_SECRET_KEY` still `minioadmin` | set a real secret |
 
-`infra/docker/docker-compose.prod.yml` makes all of these *required variables*
-(`${VAR:?message}`), so a missing one fails the stack before any container
-starts rather than booting an insecure API:
+`infra/docker/docker-compose.prod.yml` additionally turns the secrets into
+*required variables* (`${VAR:?message}`), so a missing one fails the stack before
+any container starts rather than booting an insecure API. The required set is:
+`POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_DB`, `NEO4J_PASSWORD`,
+`REDIS_PASSWORD`, `QDRANT_API_KEY`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`,
+`SECRET_KEY`, `CLERK_SECRET_KEY`, `CLERK_ISSUER`, `CORS_ORIGINS` and
+`GRAFANA_ADMIN_PASSWORD`. `DEBUG` and `REQUIRE_TOKEN_AZP` are *not* interpolated
+variables: the prod file pins `DEBUG: "false"` and the guard rejects a false
+`REQUIRE_TOKEN_AZP`, so a shell that exports either cannot weaken the deploy.
 
 ```
 $ dc up -d
@@ -141,6 +162,11 @@ scripts/smoke.sh --base-url https://rhm-api.fly.dev
 
 Notes that cost an hour if you learn them the hard way:
 
+* **The worker app runs one queue.** `deploy/worker.fly.toml` declares a single
+  process group, `crawl`. `extraction` and `contradiction` have no deployed
+  consumer until you add process groups (a commented example is in the toml) or
+  a second app — so a fresh Fly deploy crawls but never extracts. Check with
+  `fly scale show --app rhm-worker` before wondering why nothing is claimed.
 * `fly deploy .` — the `.` matters. With no positional argument the build
   context is `deploy/` and every `COPY api/...` fails.
 * The API's `release_command = "alembic upgrade head"` runs in a throwaway
@@ -236,11 +262,15 @@ The three queues have completely different bottlenecks. Scale them separately.
 |---|---|---|---|---|
 | `crawl` | Network + CPU (trafilatura, Chromium fallback) | `celery_queue_length{queue="crawl"}` rising, queue > 200 for 15m | `dc up -d --scale worker-crawler=3` | `fly scale count crawl=3 --app rhm-worker` |
 | `extraction` | LLM latency + embedding API | `celery_queue_length{queue="extraction"}` rising, or extraction job latency in `jobs` | `dc up -d --scale worker-extraction=4` | separate app / process group |
-| `contradiction` | LLM cost (Sonnet) | queue depth **and** `llm_cost_usd_total` rate | `dc up -d --scale worker-contradiction=2` | separate app / process group |
+| `contradiction` | LLM cost (the quality-tier model, whatever `LLM_MODEL_QUALITY` resolves to) | queue depth **and** `billing_usage` spend rate | `dc up -d --scale worker-contradiction=2` | separate app / process group |
 
 Compose caveat: `--scale worker-crawler=3` overrides the container name, so the
 scaled instances are not addressable by the fixed name `worker-crawler`. That is
 fine — nothing connects *to* a worker; they all pull from Redis.
+
+Caveat on the signals themselves: `celery_queue_length` has no producer (no
+celery/redis exporter is deployed — see §11 and §13), so scale on the Redis list
+lengths below, not on that metric.
 
 Per-queue concurrency is in each service's `command` (`-c 4` for crawl, `-c 2`
 for the other two). Raising concurrency on the crawl queue mostly raises memory
@@ -423,36 +453,53 @@ a concrete path, so cardinality stays flat. `unmatched` means 404s.
 
 | Panel | Metric | Notes |
 |---|---|---|
-| Rabbit holes by status | `rabbit_holes_total{status}` | A gauge. Only populated if the API calls `set_rabbit_holes_by_status()` — an empty panel means missing wiring, not zero rabbit holes |
-| Claims ingested (1h) | `increase(claims_total[1h])` | Claims are written by the **extraction worker**, not the API, so this moves only once the worker exports metrics (§11) |
-| Contradictions found (1h) | `increase(contradictions_total[1h])` | Zero while the contradiction queue is non-empty = worker failing, not sources agreeing |
-| Unverified citations (1h) | `increase(citation_unverified_total[1h])` | Any sustained non-zero is a product-integrity problem |
+| Rabbit holes by status | `rabbit_holes_total{status}` | A gauge that nothing sets: `set_rabbit_holes_by_status()` exists in `api/app/metrics.py` but has no caller, so this panel is empty by construction |
+| Claims ingested (1h) | `increase(claims_total[1h])` | `record_claims()` has no caller either — the extraction worker never touches the API's registry. Expect a flat zero |
+| Contradictions found (1h) | `increase(contradictions_total[1h])` | Same: `record_contradictions()` is never called. Zero here does **not** mean sources agree |
+| Unverified citations (1h) | `increase(citation_unverified_total[1h])` | This one **is** wired: `RAGService` calls `record_unverified_citations()` |
 
 ### Row 3 — LLM
 
 | Panel | Metric | Notes |
 |---|---|---|
-| Tokens / min by model | `rate(llm_tokens_total{model,kind})` | Prompt:completion far above ~3:1 means oversized RAG context or a retry loop |
-| Cumulative LLM spend | `sum(llm_cost_usd_total)` | Process counter — **resets on restart** |
-| LLM spend last 24h | `sum(increase(llm_cost_usd_total[24h]))` | The figure that survives restarts; alert threshold $200/day |
-| RAG outcomes (1h) | `increase(rag_queries_total{outcome})` | `no_evidence` spikes after a Qdrant restart; `degraded` = LLM call failed and raw evidence was returned |
+| Tokens / min by model | `rate(llm_tokens_total{model,kind})` | `record_llm_tokens()` has no caller anywhere in `api/`, `workers/` or `packages/`, so this panel is empty |
+| Cumulative LLM spend | `sum(llm_cost_usd_total)` | `record_llm_cost()` likewise has no caller — the counter is always 0 |
+| LLM spend last 24h | `sum(increase(llm_cost_usd_total[24h]))` | Same source, same gap. `billing_usage` in Postgres is the only real spend record |
+| RAG outcomes (1h) | `increase(rag_queries_total{outcome})` | Wired: `_record_outcome()` in `services/rag.py` increments it with `answered` / `no_evidence` / `degraded` |
 
-Rule of thumb for cost: `MAX_COST_PER_RABBIT_HOLE` defaults to $2.00. A rabbit
-hole at depth 3 with four source types normally lands at $0.40–$1.20. Anything
-above $2 consistently means a retry loop or a contradiction run on Sonnet over
-too many pairs.
+Rule of thumb for cost: `MAX_COST_PER_RABBIT_HOLE` defaults to $2.00 and is
+checked before the next stage is enqueued. There is no measured per-hole spend
+figure in this repository, so treat any "typical cost" number as unmeasured;
+read `billing_usage` for what a hole actually cost.
 
 ---
 
 ## 10. Alerts — what each one means and the first three things to check
 
-Alert definitions: `infra/prometheus/alerts.yml`. Rules are validated with
-`promtool check rules`; reload them without a restart via
-`curl -X POST http://localhost:9090/-/reload`.
+Alert definitions live in `infra/prometheus/alerts.yml`, which is the only rules
+file the prod compose mounts. Rules are validated with `promtool check rules`;
+reload them without a restart via `curl -X POST http://localhost:9090/-/reload`.
 
-**Read this first:** alerts that reference `job="neo4j"`, `job="postgres"`,
-`job="qdrant"`, `job="node"` or `celery_queue_length` are **inert** until the
-matching exporter is scraped (see the commented block in
+**Only four rules are live:**
+
+| Rule | Expression source | Notes |
+|---|---|---|
+| `ApiDown` | `up{job="rhm-api"} == 0` for 2m | fires |
+| `ApiHighErrorRate` | 5xx share over 5m | fires |
+| `ApiLatencyP99High` | p99 from `http_request_duration_seconds_bucket` | fires |
+| `CitationVerificationFailureRateHigh` | `citation_unverified_total` rate | fires |
+
+Everything else in this section is a **playbook for a rule that does not exist
+yet**. `WorkerQueueBacklog`, `WorkerQueueBacklogCritical`,
+`RabbitHoleFailureRateHigh`, `Neo4jDown`, `PostgresDown`, `QdrantDown`,
+`DiskSpaceLow`, `DiskSpaceCritical`, `LlmSpendHigh` and `LlmSpendCritical` are
+commented out in `infra/prometheus/alerts.todo.yml`, each labelled with the
+prerequisite it is missing. They cannot fire, and no alert will page you for
+them.
+
+**Read this first:** even once enabled, alerts that reference `job="neo4j"`,
+`job="postgres"`, `job="qdrant"`, `job="node"` or `celery_queue_length` are
+**inert** until the matching exporter is scraped (see the commented block in
 `infra/prometheus/prometheus.yml`). They produce no series, so they never fire.
 An absent exporter is not an alarm; it is a gap — the gaps are listed in §13.
 
@@ -499,10 +546,11 @@ Common causes: a missing index on a `MATCH` in `GraphService` (check
 `init_schema.py` ran), Postgres pool exhaustion under concurrency, or Redis
 `maxmemory-policy allkeys-lru` evicting hot keys.
 
-### Alert: WorkerQueueBacklog
+### Playbook: WorkerQueueBacklog (rule disabled)
 
 `celery_queue_length{queue} > 200` for 15m (or > 1000 for 30m, critical).
-**Requires a Celery/Redis exporter** — see the note inside `alerts.yml` and §11.
+**Requires a Celery/Redis exporter** — the rule is commented out in
+`alerts.todo.yml` and the scrape job is commented out in `prometheus.yml`; see §11.
 
 ```bash
 dc exec redis redis-cli -n 1 llen crawl                 # actual queue depth, no exporter needed
@@ -515,7 +563,7 @@ all (crash loop, wrong queue name, wrong broker URL). If tasks are active but
 never finish, look for a hung Playwright page or a crawler with no timeout.
 Scale out (§6) *and* find the stuck task — scaling alone just buys time.
 
-### Alert: RabbitHoleFailureRateHigh
+### Playbook: RabbitHoleFailureRateHigh (rule disabled)
 
 `> 20%` of rabbit holes in `status=failed` for 30m.
 
@@ -529,7 +577,7 @@ Usual suspects: embedding provider unconfigured (`embedding_dimension()` raises,
 so Qdrant upserts fail), `EMBEDDING_DIM` disagreeing with the model, or a crawler
 returning nothing so no claims are extracted.
 
-### Alert: Neo4jDown
+### Playbook: Neo4jDown (rule disabled)
 
 `up{job="neo4j"} == 0` for 3m (needs `NEO4J_server_metrics_prometheus_enabled`,
 which `docker-compose.prod.yml` sets).
@@ -544,7 +592,7 @@ An OOM kill is the common cause — the compose file caps heap at 1G and page
 cache at 512m, and the container limit is 2560M. If it OOM-killed, raise the
 limit before restarting, or it will happen again mid-query.
 
-### Alert: PostgresDown
+### Playbook: PostgresDown (rule disabled)
 
 `up{job="postgres"} == 0` for 3m (needs postgres_exporter).
 
@@ -557,7 +605,7 @@ df -h /var/lib/docker                                   # a full disk panics Pos
 Postgres rarely "just stops": it is disk full, OOM, or a corrupt volume after an
 unclean shutdown. Do not `docker compose down -v` — that deletes the volume.
 
-### Alert: QdrantDown
+### Playbook: QdrantDown (rule disabled)
 
 `up{job="qdrant"} == 0` for 3m.
 
@@ -572,7 +620,7 @@ answers degrade to `outcome="no_evidence"` and extraction cannot upsert. Watch
 that panel — a spike there right after a Qdrant restart is expected; a spike with
 Qdrant healthy means the collection is missing or at the wrong dimension.
 
-### Alert: DiskSpaceLow
+### Playbook: DiskSpaceLow (rule disabled)
 
 `< 15%` free on a mounted filesystem for 10m (`< 5%` = critical).
 
@@ -587,7 +635,7 @@ Growth lives in `neo4j_data`, `qdrant_data`, `postgres_data`, `minio_data` and
 `PROMETHEUS_RETENTION` (default `15d`). Lower it and restart Prometheus before
 deleting anything else. Never delete a data volume to make space.
 
-### Alert: LlmSpendHigh
+### Playbook: LlmSpendHigh (rule disabled)
 
 `increase(llm_cost_usd_total[1h]) > $25` (warning), `> $200/24h` (critical).
 
@@ -610,9 +658,15 @@ emitting `[claim:ID]` references that were never retrieved.
 
 ```bash
 dc logs --tail=200 api | grep 'rag.answered' | tail -20     # logs retrieved/cited/unverified per answer
-dc exec api env | grep RAG_                                    # RAG_TOP_K, RAG_CONTEXT_BUDGET_TOKENS
+dc exec api env | grep RAG_                                    # RAG_CONTEXT_BUDGET_TOKENS is the live one
 git log --oneline -5 -- packages/llm-prompts/                   # did a prompt version change?
 ```
+
+Note that `verified: false` now means one of two things: the id was never retrieved, **or** it
+was retrieved but shares no significant term with the sentence it is attached to
+(`RAGService.citation_verdicts`). `rag.citation_unsupported` is logged at WARNING for the
+second case, so grep that too. `RAG_TOP_K` and `RAG_DENSE_SCORE_FLOOR` are in `Settings` but
+read by nothing — changing them has no effect on this alert or on retrieval.
 
 Check in this order: prompt version changed → evidence block truncated by
 `RAG_CONTEXT_BUDGET_TOKENS` (claims cut off mid-ID) → retrieval returning stale
@@ -624,10 +678,16 @@ failure the whole provenance design exists to prevent.
 
 ## 11. Worker metrics (why some panels are quiet)
 
-`api/app/metrics.py` registers metrics in the **API process**. The counters
-`claims_total`, `contradictions_total` and `llm_*` are incremented wherever the
-`record_*` helper is called — and most of that work happens in the Celery
-workers, which do not serve `/metrics`.
+`api/app/metrics.py` registers every metric in the **API process**. Only three of its
+`record_*` helpers have a caller: `record_http_request` (middleware) and
+`record_rag_query` / `record_unverified_citations` (`services/rag.py`).
+
+`record_claims`, `record_contradictions`, `record_llm_tokens`, `record_llm_cost`,
+`record_rabbit_hole` and `set_rabbit_holes_by_status` are **never called**, in the API
+or in the workers — `grep -rn "record_claims\|record_llm_cost\|set_rabbit_holes_by_status"
+--include=*.py api workers packages` returns only their definitions. So the Pipeline
+and LLM rows of the dashboard are empty because nothing produces those series, not
+merely because the work happens in another process.
 
 Three ways to close the gap, in order of preference:
 
@@ -649,19 +709,30 @@ Until one of these exists, treat those panels as "API-side only" and read
 
 ## 12. Smoke test fails
 
-`scripts/smoke.sh` runs four checks; each failure points at one thing.
+`scripts/smoke.sh` runs four checks: `GET /health` returns 200, the health payload
+reports a boolean `neo4j`, `GET /api/v1/rabbitholes` answers 200/401 (never 5xx), and
+`GET /metrics` returns 200 with an `http_requests_total` series. Each failure points at
+one thing.
 
 | Symptom | Meaning | First command |
 |---|---|---|
 | `GET /health returned 000` | Nothing listening / DNS wrong | `dc ps api` |
 | `GET /health returned 502` | Proxy up, API down | `dc logs --tail=100 api` |
-| `health status is 'degraded'` | API up, a subsystem is not | `curl -sS localhost:8000/health \| python3 -m json.tool` |
-| `neo4j is NOT reachable` | `NEO4J_URI`/password wrong or Neo4j down | `dc exec neo4j cypher-shell -u neo4j -p "$NEO4J_PASSWORD" 'RETURN 1'` |
+| `health status is 'degraded'` | API up, a required subsystem is up and an optional one is not | `curl -sS localhost:8000/health \| python3 -m json.tool` |
+| `health status is 'error'` | Postgres or Neo4j is down (HTTP 503) | `dc ps postgres neo4j` |
+| `health payload has no boolean 'neo4j' field` | **Expected today** — see the warning below | — |
 | `/api/v1/rabbitholes returned 500` | Route exists, its dependencies do not | `dc logs --tail=200 api \| grep Traceback` |
 | `/api/v1/rabbitholes returned 403` | Token lacks scope (warn, not fail) | check the Clerk role claims |
 | `/metrics returned 404` | `setup_metrics(app)` not called, or an old image | `dc exec api python -c "import app.metrics as m; print(m.metrics_enabled())"` |
 | `/metrics` has no `http_requests_total` | Something else is serving that path | `dc exec api curl -fsS localhost:8000/metrics \| head` |
-| `environment is 'development'` | The prod override was not applied | `dc config \| grep ENVIRONMENT` |
+| `environment is 'development'` | The prod override was not applied (only checked with `RHM_SMOKE_EXPECT_PROD=1`) | `dc config \| grep ENVIRONMENT` |
+
+**Warning: check 2 cannot pass against this API.** The script parses a top-level
+`"neo4j"` boolean and an `"auth"` string from `/health`; `app/main.py` returns
+`checks.neo4j.ok` and publishes no auth mode at all (audit C4 removed it so an
+anonymous caller cannot learn which auth mode is active). The result is a guaranteed
+`health payload has no boolean 'neo4j' field` failure and a `dev-bypass` warning that
+never fires. Fix the script — do not re-add the fields.
 
 Exit codes: `0` all good, `1` at least one check failed, `2` usage error. It is
 safe to run repeatedly — every request is a GET.
@@ -673,17 +744,31 @@ safe to run repeatedly — every request is a GET.
 * **No exporter for Postgres, Neo4j, Qdrant, node or Celery is deployed by
   default.** The scrape jobs are commented in `prometheus.yml`, so
   `Neo4jDown`, `PostgresDown`, `QdrantDown`, `DiskSpaceLow` and
-  `WorkerQueueBacklog` cannot fire yet. Until then, `scripts/smoke.sh` plus the
-  `/health` `neo4j` flag are the real availability signal.
-* **Worker-side counters are not scraped** (§11).
+  `WorkerQueueBacklog` cannot fire even if you uncomment their rules. Until then,
+  `scripts/smoke.sh` plus the `/health` `checks.neo4j.ok` flag are the real
+  availability signal.
+* **Nine further alert rules are disabled** — `WorkerQueueBacklog`,
+  `WorkerQueueBacklogCritical`, `RabbitHoleFailureRateHigh`, `Neo4jDown`,
+  `PostgresDown`, `QdrantDown`, `DiskSpaceLow`, `DiskSpaceCritical`,
+  `LlmSpendHigh`, `LlmSpendCritical` sit commented in
+  `infra/prometheus/alerts.todo.yml` (§10). Only `ApiDown`,
+  `ApiHighErrorRate`, `ApiLatencyP99High` and
+  `CitationVerificationFailureRateHigh` are loaded.
+* **Half the dashboard has no producer** (§11): `claims_total`,
+  `contradictions_total`, `llm_tokens_total`, `llm_cost_usd_total` and
+  `rabbit_holes_total` are registered but never incremented.
+* **`scripts/smoke.sh` cannot pass check 2** (§12): it reads `/health` fields the API
+  no longer returns.
 * **`/metrics` is unauthenticated.** It is loopback-bound in compose and
   private-network-only on Fly; do not publish it.
 * **Multiple uvicorn workers split the Prometheus registry.** Keep
-  `API_WORKERS=1` per container and scale with replicas.
+  `API_WORKERS=1` per container (the prod compose default) and scale with replicas.
 * **No alert for `web` (frontend) availability** — it has no metrics endpoint.
   Probe it from outside (`blackbox_exporter` + `probe_success`) if you need one.
-* **`docker-compose.prod.yml` keeps the base file's loopback port publishing.**
-  Nothing is publicly reachable, but the ports are open on `127.0.0.1`. Add
-  `ports: !reset []` (Compose ≥ 2.24) if that matters on your host.
+* **The API and the web container are published on all interfaces.**
+  `docker-compose.prod.yml` does not reset the base file's `8000:8000` and
+  `3000:80` mappings — only the datastores are bound to `127.0.0.1`. Add
+  `ports: !reset []` (Compose ≥ 2.24) to `api` and `web`, or put a proxy in front,
+  before exposing the host.
 * **Backups are not scheduled.** Add a cron/systemd timer:
   `15 3 * * * cd /srv/rhm && ./scripts/backup.sh --keep 14 --out /mnt/backups`.

@@ -216,6 +216,17 @@ services:
       S3_SECRET_KEY: ${S3_SECRET_KEY:?S3_SECRET_KEY must be set}
     # -O fair: with prefetch_multiplier=1 and long crawls, the default prefetch
     # order lets one slow task starve the rest of the pool.
+      # ── Worker metrics (deploy/RUNBOOK.md § 11) ─────────────────────────────
+      # The worker serves /metrics on WORKER_METRICS_PORT from the Celery
+      # `worker_ready` signal; Prometheus scrapes it as job `rhm-workers`
+      # (infra/prometheus/prometheus.yml). No published port: Prometheus is on
+      # this network and reaches the container address directly.
+      # PROMETHEUS_MULTIPROC_DIR merges the prefork children's counters into
+      # one scrape. It MUST be container-local (a /tmp path), never a shared
+      # volume: two workers writing one directory would be summed into one
+      # nonsense series.
+      PROMETHEUS_MULTIPROC_DIR: /tmp/rhm-prometheus
+      WORKER_METRICS_PORT: "9101"
     command: celery -A workers.celery_app worker -Q crawl -c 4 -O fair --loglevel=info --max-tasks-per-child=200
     deploy:
       resources:
@@ -242,6 +253,17 @@ services:
       S3_ENDPOINT: http://minio:9000
       S3_ACCESS_KEY: ${S3_ACCESS_KEY:?S3_ACCESS_KEY must be set}
       S3_SECRET_KEY: ${S3_SECRET_KEY:?S3_SECRET_KEY must be set}
+      # ── Worker metrics (deploy/RUNBOOK.md § 11) ─────────────────────────────
+      # The worker serves /metrics on WORKER_METRICS_PORT from the Celery
+      # `worker_ready` signal; Prometheus scrapes it as job `rhm-workers`
+      # (infra/prometheus/prometheus.yml). No published port: Prometheus is on
+      # this network and reaches the container address directly.
+      # PROMETHEUS_MULTIPROC_DIR merges the prefork children's counters into
+      # one scrape. It MUST be container-local (a /tmp path), never a shared
+      # volume: two workers writing one directory would be summed into one
+      # nonsense series.
+      PROMETHEUS_MULTIPROC_DIR: /tmp/rhm-prometheus
+      WORKER_METRICS_PORT: "9101"
     command: celery -A workers.celery_app worker -Q extraction -c 2 -O fair --loglevel=info --max-tasks-per-child=100
     deploy:
       resources:
@@ -269,6 +291,17 @@ services:
       QDRANT_API_KEY: ${QDRANT_API_KEY:?QDRANT_API_KEY must be set}
       S3_ACCESS_KEY: ${S3_ACCESS_KEY:?S3_ACCESS_KEY must be set}
       S3_SECRET_KEY: ${S3_SECRET_KEY:?S3_SECRET_KEY must be set}
+      # ── Worker metrics (deploy/RUNBOOK.md § 11) ─────────────────────────────
+      # The worker serves /metrics on WORKER_METRICS_PORT from the Celery
+      # `worker_ready` signal; Prometheus scrapes it as job `rhm-workers`
+      # (infra/prometheus/prometheus.yml). No published port: Prometheus is on
+      # this network and reaches the container address directly.
+      # PROMETHEUS_MULTIPROC_DIR merges the prefork children's counters into
+      # one scrape. It MUST be container-local (a /tmp path), never a shared
+      # volume: two workers writing one directory would be summed into one
+      # nonsense series.
+      PROMETHEUS_MULTIPROC_DIR: /tmp/rhm-prometheus
+      WORKER_METRICS_PORT: "9101"
     command: celery -A workers.celery_app worker -Q contradiction -c 2 -O fair --loglevel=info --max-tasks-per-child=100
     deploy:
       resources:

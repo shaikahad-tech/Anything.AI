@@ -6,7 +6,7 @@
 # fails fastest:
 #
 #   1. GET /health            → 200, JSON status == "ok"
-#   2. GET /health            → neo4j == true  (the graph is reachable, not just
+#   2. GET /health            → checks.neo4j.ok == true  (the graph is reachable, not just
 #                               the process answering)
 #   3. GET /api/v1/rabbitholes → 200 or 401, never 5xx  (401 is the correct
 #                               answer when auth is on and no token is sent —
@@ -132,8 +132,9 @@ else
 
   STATUS="$(json_get "$HEALTH_BODY" 'd.get("status")')"
   ENVIRONMENT="$(json_get "$HEALTH_BODY" 'd.get("environment")')"
-  AUTH_MODE="$(json_get "$HEALTH_BODY" 'd.get("auth")')"
-  info "environment=${ENVIRONMENT:-?} auth=${AUTH_MODE:-?}"
+  # `/health` deliberately no longer reports the auth mode (audit C4): telling an
+  # anonymous caller whether the dev bypass is active is itself a leak.
+  info "environment=${ENVIRONMENT:-?}"
 
   if [ "$STATUS" = "ok" ]; then
     pass "health status is 'ok'"
@@ -141,16 +142,22 @@ else
     fail "health status is '${STATUS:-<missing>}' (expected 'ok')"
   fi
 
-  NEO4J="$(json_get "$HEALTH_BODY" 'd.get("neo4j")')"
+  # The response shape is {"checks": {"neo4j": {"ok": bool, ...}, ...}}.
+  NEO4J="$(json_get "$HEALTH_BODY" 'd.get("checks", {}).get("neo4j", {}).get("ok")')"
   case "$NEO4J" in
     true)  pass "neo4j is reachable" ;;
     false) fail "neo4j is NOT reachable (check NEO4J_URI and the neo4j container)" ;;
-    *)     fail "health payload has no boolean 'neo4j' field (got '${NEO4J:-<missing>}')" ;;
+    *)     fail "health payload has no checks.neo4j.ok field (got '${NEO4J:-<missing>}')" ;;
   esac
 
-  if [ "$AUTH_MODE" = "dev-bypass" ]; then
-    warn "auth mode is dev-bypass — this deployment accepts unauthenticated requests"
-  fi
+  for sub in postgres redis qdrant; do
+    ok="$(json_get "$HEALTH_BODY" "d.get('checks', {}).get('$sub', {}).get('ok')")"
+    case "$ok" in
+      true)  pass "$sub is reachable" ;;
+      false) warn "$sub is not reachable (required for postgres, optional otherwise)" ;;
+      *)     warn "$sub not reported by /health" ;;
+    esac
+  done
   if [ "$ENVIRONMENT" = "development" ] && [ "${RHM_SMOKE_EXPECT_PROD:-0}" = "1" ]; then
     fail "environment is 'development' but a production deployment was expected"
   fi

@@ -60,6 +60,9 @@ jobs:
       - run: pip install -e packages/shared-types -e packages/llm-client -e packages/llm-prompts
       - name: pytest
         run: python -m pytest tests/ eval/tests -q
+      - name: metrics backing
+        run: python scripts/check_metrics_backing.py
+
       - name: retrieval evaluation
         run: |
           cd eval && python run_eval.py --strict

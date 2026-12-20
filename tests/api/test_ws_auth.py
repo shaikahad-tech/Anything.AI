@@ -73,6 +73,25 @@ def jwks(monkeypatch: pytest.MonkeyPatch, public_jwk: dict[str, Any]) -> None:
     monkeypatch.setattr(auth_module._jwks, "get", fake_get)
 
 
+def _pem(private_key: Any) -> bytes:
+    """
+    Serialise the signing key to PEM bytes.
+
+    python-jose only accepts a private-key *object* from 3.5 onward; the pinned
+    3.4.0 raises `JWSError: Unable to parse an RSA_JWK from key` before the code
+    under test runs. Passing PEM bytes works on every version, which is why the
+    suite must do it this way — otherwise it passes on a developer's machine and
+    fails in CI, which is the worst possible outcome for a security test.
+    """
+    from cryptography.hazmat.primitives import serialization
+
+    return private_key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.PKCS8,
+        encryption_algorithm=serialization.NoEncryption(),
+    )
+
+
 def mint(rsa_key: Any, **overrides: Any) -> str:
     claims: dict[str, Any] = {
         "sub": "user_2testsubject",
@@ -82,7 +101,7 @@ def mint(rsa_key: Any, **overrides: Any) -> str:
         "azp": "https://app.example.test",
     }
     claims.update(overrides)
-    return jwt.encode(claims, rsa_key, algorithm="RS256", headers={"kid": KID})
+    return jwt.encode(claims, _pem(rsa_key), algorithm="RS256", headers={"kid": KID})
 
 
 async def test_a_valid_token_authenticates(rsa_key: Any) -> None:
@@ -112,7 +131,7 @@ async def test_a_forged_signature_is_rejected(rsa_key: Any) -> None:
     attacker_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     forged = jwt.encode(
         {"sub": "user_2testsubject", "iss": ISSUER, "exp": 4_102_444_800},
-        attacker_key,
+        _pem(attacker_key),
         algorithm="RS256",
         headers={"kid": KID},
     )
@@ -149,7 +168,7 @@ async def test_a_token_with_no_expiry_is_rejected(rsa_key: Any) -> None:
     """
     token = jwt.encode(
         {"sub": "user_2testsubject", "iss": ISSUER},
-        rsa_key,
+        _pem(rsa_key),
         algorithm="RS256",
         headers={"kid": KID},
     )
@@ -161,7 +180,7 @@ async def test_an_unknown_kid_is_rejected(rsa_key: Any) -> None:
     """A kid we do not have a key for must not authenticate."""
     token = jwt.encode(
         {"sub": "user_2testsubject", "iss": ISSUER, "exp": 4_102_444_800},
-        rsa_key,
+        _pem(rsa_key),
         algorithm="RS256",
         headers={"kid": "not-a-real-kid"},
     )
@@ -193,7 +212,7 @@ async def test_a_token_with_no_azp_is_rejected_when_required(rsa_key: Any) -> No
     """Guards the other half of S1: a missing azp was skipped, not rejected."""
     token = jwt.encode(
         {"sub": "user_2testsubject", "iss": ISSUER, "exp": 4_102_444_800},
-        rsa_key,
+        _pem(rsa_key),
         algorithm="RS256",
         headers={"kid": KID},
     )

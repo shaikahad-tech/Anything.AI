@@ -210,11 +210,14 @@ def publish_ws_batch(
                 error=str(exc),
             )
             continue
+        # `PUBLISH` returns the number of clients that received the message.
+        # Zero means the event went nowhere — that is a delivery failure, not a
+        # success, and the old code counted it as one.
         for result in results:
             if result:
                 _record(True, None)
                 published += 1
             else:
-                _record(True, None)
+                _record(False, "no subscribers")
 
     return published

@@ -33,6 +33,12 @@ arxiv==2.1.3
 google-api-python-client==2.156.0
 
 # --- Observability / resilience ---
+# Same pin as api/requirements.txt: the worker /metrics endpoint and the API
+# /metrics endpoint must speak one prometheus_client version, and the
+# PROMETHEUS_MULTIPROC_DIR value-file format is not stable across majors.
+# Optional at runtime (workers/workers/observability.py degrades to no-ops),
+# but required for the worker metrics pipeline to exist at all.
+prometheus-client==0.21.1
 structlog==24.4.0
 tenacity==9.0.0
 sentry-sdk==2.19.2

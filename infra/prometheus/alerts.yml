@@ -4,10 +4,55 @@
 # producer, or scrape jobs that are commented out. A rule that cannot fire is
 # worse than no rule, because it reads as coverage.
 #
-# The unbacked rules are preserved, commented, in alerts.todo.yml. Enable each
-# only once its prerequisite exists.
+# Every rule here names the job that produces its metric, and every one of those
+# jobs is a live entry in prometheus.yml: `rhm-api` (the API's /metrics) or
+# `rhm-workers` (the Celery workers' /metrics, added when the workers got a
+# scrapeable endpoint — see workers/workers/metrics_server.py).
+#
+# Rules that are still unbacked are preserved, commented, in alerts.todo.yml,
+# each with the prerequisite it is waiting on. Do not move one back here until
+# that prerequisite exists: an inert rule reads as coverage it does not have.
 
 groups:
+- name: rhm-workers
+  # Backed by the `rhm-workers` scrape job. Both rules were in alerts.todo.yml
+  # until the workers served /metrics; the counters they read are now written by
+  # the extraction and contradiction tasks and merged across prefork children by
+  # PROMETHEUS_MULTIPROC_DIR.
+  rules:
+  - alert: WorkerMetricsDown
+    expr: up{job="rhm-workers"} == 0
+    for: 5m
+    labels:
+      severity: warning
+      component: workers
+    annotations:
+      summary: Worker {{ $labels.service }} is not answering Prometheus scrapes
+      description: '{{ $labels.instance }} (queue {{ $labels.queue }}) has failed scrapes
+        for 5 minutes. Either the worker is down, or it is up but its metrics server
+        never started: prometheus_client missing from the image, worker_ready not
+        firing, or WORKER_METRICS_PORT already bound inside the container. Note this
+        is about the metrics endpoint, not the queue — a worker can be consuming
+        tasks normally and still fail this, which is exactly the case where the
+        pipeline panels go quiet for no visible reason.'
+      runbook: deploy/RUNBOOK.md#alert-workermetricsdown
+      runbook_url: deploy/RUNBOOK.md#alert-workermetricsdown
+  - alert: RabbitHoleFailureRateHigh
+    expr: "(\n  sum(rabbit_holes_total{job=\"rhm-workers\",status=\"failed\"})\n  /\n  clamp_min(sum(rabbit_holes_total{job=\"rhm-workers\"}), 1)\n) > 0.2\n"
+    for: 30m
+    labels:
+      severity: warning
+      component: pipeline
+    annotations:
+      summary: More than 20% of rabbit holes are in status=failed
+      description: '{{ $value | humanizePercentage }} of rabbit holes are failed. The
+        gauge behind this is re-read from Postgres every WORKER_METRICS_REFRESH_SECONDS
+        (default 15s) by the worker metrics server, so an empty series means the
+        metrics server is not running rather than the pipeline being healthy. When
+        real, the cause is usually the embedding provider (no key, wrong EMBEDDING_DIM)
+        or a crawler that returns nothing.'
+      runbook: deploy/RUNBOOK.md#alert-rabbitholefailureratehigh
+      runbook_url: deploy/RUNBOOK.md#alert-rabbitholefailureratehigh
 - name: rhm-api-health
   rules:
   - alert: ApiDown
@@ -58,6 +103,38 @@ groups:
       runbook_url: deploy/RUNBOOK.md#alert-apilatencyp99high
 - name: rhm-llm
   rules:
+  - alert: LlmSpendHigh
+    expr: sum(increase(llm_cost_usd_total{job="rhm-workers"}[1h])) > 25
+    for: 10m
+    labels:
+      severity: warning
+      component: llm
+    annotations:
+      summary: LLM spend is ${{ $value | printf "%.2f" }}/hour
+      description: >-
+        Spend over the last hour passed $25. At this rate the monthly bill is
+        ~$18k. Compare against MAX_COST_PER_RABBIT_HOLE (default $2.00) and check
+        which model is driving it — break the metric down by model:
+        sum by (model) (increase(llm_cost_usd_total{job="rhm-workers"}[1h])).
+        A runaway contradiction run on claude-sonnet is the usual cause. This
+        rule was inert until the workers served /metrics; it now reads the
+        worker job, which is where every LLM call is made.
+      runbook: deploy/RUNBOOK.md#alert-llmspendhigh
+      runbook_url: deploy/RUNBOOK.md#alert-llmspendhigh
+  - alert: LlmSpendCritical
+    expr: sum(increase(llm_cost_usd_total{job="rhm-workers"}[24h])) > 200
+    for: 30m
+    labels:
+      severity: critical
+      component: llm
+    annotations:
+      summary: LLM spend is ${{ $value | printf "%.2f" }} in 24h
+      description: "Daily spend above $200. Either the token budget enforcement is not\
+        \ wired (MAX_COST_PER_RABBIT_HOLE is a setting, not a guard — the caller\
+        \ must check it), or a retry loop is re-running extraction. Consider rotating\
+        \ the provider key to stop the bleed while you investigate."
+      runbook: deploy/RUNBOOK.md#alert-llmspendhigh
+      runbook_url: deploy/RUNBOOK.md#alert-llmspendhigh
   - alert: CitationVerificationFailureRateHigh
     expr: "(\n  sum(rate(citation_unverified_total{job=\"rhm-api\"}[15m]))\n  /\n\
       \  clamp_min(sum(rate(rag_queries_total{job=\"rhm-api\",outcome=\"answered\"\

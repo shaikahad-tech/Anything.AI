@@ -74,6 +74,7 @@ from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_ex
 from rhm_llm_client import LLMError, SyncChatClient, SyncEmbeddingClient, fast_model
 from rhm_llm_prompts import CLAIM_EXTRACTION_V1
 from workers.celery_app import app
+from workers.observability import record_claims
 from workers.pipeline import heartbeat
 from workers.utils.pubsub import publish_ws_batch
 from workers.utils.vector import QdrantSyncStore
@@ -384,6 +385,11 @@ def _run_extraction(
                     claims=len(claims),
                     linked=linked_count,
                 )
+
+            # claims_total — counted from what the graph write actually linked,
+            # not from what the model proposed: a claim whose span could not be
+            # located was dropped above and never reached the graph.
+            record_claims(linked_count)
 
             # Entities, grouped by label so the label stays a literal.
             for label in ("Person", "Organization", "Event"):

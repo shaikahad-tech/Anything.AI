@@ -135,7 +135,12 @@ class QdrantSyncStore:
                 },
             )
 
-    def delete_stale_for_source(self, source_id: str, keep_claim_ids: list[str]) -> int:
+    def delete_stale_for_source(
+        self,
+        rabbit_hole_id: str,
+        source_id: str,
+        keep_claim_ids: list[str],
+    ) -> int:
         """
         Delete the vectors for one source that a re-extraction no longer produced.
 

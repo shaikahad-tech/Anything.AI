@@ -5,6 +5,25 @@ serious research instrument rather than a demo. Every value here is either lifte
 from a public design system or backed by a cited source — nothing is invented for
 its own sake.
 
+**Status.** This file is a *specification*, not a description of every pixel in the
+current build. `web/` contains a Vite + React + TypeScript app (`web/src/`) that
+implements this contract where it is checked in code:
+
+- the graph canvas uses `@xyflow/react` with `colorMode="dark"`, `minZoom={0.25}`,
+  `maxZoom={1.6}` and a `MiniMap` (`web/src/components/graph/graph-canvas.tsx`);
+- the splitter is a real `role="separator"` control with `aria-valuenow/min/max`
+  and keyboard handling (`web/src/components/ui/splitter.tsx`);
+- citation chips read the API's `citations[].verified` flag and colour their dot
+  `success` / `danger` from it (`web/src/components/chat/citation.tsx`);
+- `prefers-reduced-motion` is honoured both in CSS and as React state
+  (`web/src/index.css`, `web/src/lib/motion.ts`);
+- the surface ladder, accent and semantic colours are defined in
+  `web/tailwind.config.ts` and `web/src/index.css`.
+
+Where this document and the code disagree, the code is the product and this file is
+the bug. The Radix step numbers and the external links are provenance for the
+palette and the motion timings; they are not claims about this repository.
+
 ---
 
 ## 1. Surface ladder
