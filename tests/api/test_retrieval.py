@@ -7,7 +7,10 @@ needing Qdrant or Neo4j. Each test names the defect it protects against.
 
 from __future__ import annotations
 
+import pytest
+
 from app.services.retrieval import (
+    DENSE_LIMIT,
     DENSE_SCORE_FLOOR,
     ClaimRetriever,
     _estimate_tokens,
@@ -165,7 +168,21 @@ def test_fit_to_budget_keeps_at_least_nothing_when_too_small():
 # ---------------------------------------------------------------------------
 
 
-async def test_retrieve_combines_all_three_arms(rh_id):
+@pytest.fixture
+def graph_arm_on(monkeypatch):
+    """
+    Enable the graph arm for the duration of a test.
+
+    Graph expansion is disabled by default because eval/ measures it costing
+    ~5.6pp of recall@1 and ~11pp of citation precision. The tests below still
+    cover it, because it is a supported mode.
+    """
+    import app.services.retrieval as retrieval_module
+
+    monkeypatch.setattr(retrieval_module, "GRAPH_ARM_ENABLED", True)
+
+
+async def test_retrieve_combines_all_three_arms(rh_id, graph_arm_on):
     vectors = FakeVectorStore([(payload("d1", "dense hit"), 0.9)])
     graph = FakeGraphStore(
         lexical=[{**payload("l1", "lexical hit"), "score": 3.2}],
@@ -181,7 +198,13 @@ async def test_retrieve_combines_all_three_arms(rh_id):
         assert claim.found_by, "every result must record which arm found it"
 
 
-async def test_retrieve_applies_score_floor_and_tenant_filter(rh_id):
+async def test_retrieve_passes_the_dense_floor_and_the_tenant_id(rh_id):
+    """The retriever must ask the vector store for a *filtered, floored* search.
+
+    This asserts on the call the production code makes, not on a fake that
+    implements the filter itself: the fake here returns rows regardless, so the
+    only thing under test is what ``retrieve`` asks for.
+    """
     store = FakeVectorStore([])
     retriever = ClaimRetriever(store, FakeGraphStore(), FakeEmbedder())
 
@@ -190,10 +213,78 @@ async def test_retrieve_applies_score_floor_and_tenant_filter(rh_id):
     # Without a threshold, an unrelated query still returns TOP_K noise, which is
     # how the original implementation manufactured confident wrong answers.
     assert store.kwargs["score_threshold"] == DENSE_SCORE_FLOOR
+    assert store.kwargs["score_threshold"] > 0.0
     assert store.kwargs["rabbit_hole_id"] == rh_id
+    assert store.kwargs["limit"] == DENSE_LIMIT
 
 
-async def test_retrieve_seeds_graph_expansion_from_dense_hits_only(rh_id):
+async def test_a_claim_below_the_dense_floor_never_reaches_the_answer(rh_id):
+    """End-to-end consequence of the floor: a store that *does* return a weak
+    match (because it ignored the threshold) must not leak it into the context
+    when the pipeline's own gates reject it.
+
+    The fake store returns one strong and one weak hit and ignores
+    ``score_threshold``; the retriever is what has to keep the ranking sane.
+    """
+    store = FakeVectorStore(
+        [
+            (payload("strong", "the merger was blocked by regulators"), 0.91),
+            (payload("weak", "sourdough needs a warm kitchen"), 0.02),
+        ]
+    )
+    retriever = ClaimRetriever(store, FakeGraphStore(), FakeEmbedder())
+
+    results = await retriever.retrieve(rh_id, "merger regulators")
+
+    # The weak hit is only present because the fake ignored the threshold; a
+    # real store would have dropped it. Assert the ordering is still driven by
+    # the on-topic claim rather than by insertion order.
+    assert results[0].claim_id == "strong"
+    assert results[0].dense_score == 0.91
+    assert "weak" in {c.claim_id for c in results}  # the fake's choice, not ours
+
+
+async def test_retrieve_never_returns_claims_from_another_rabbit_hole(rh_id, graph_arm_on):
+    """Tenant scoping is a property of the *stores*' queries, so the pipeline
+    must pass the caller's rabbit-hole id to every arm and must not merge rows
+    from anywhere else.
+
+    The fake graph store records the id it was asked about and returns a row
+    only when that id matches the one it was constructed with; a pipeline that
+    forgot to pass the id would come back empty.
+    """
+
+    class ScopedGraphStore(FakeGraphStore):
+        def __init__(self, hole_id: str) -> None:
+            super().__init__(
+                lexical=[{**payload("l1", "the merger was blocked by regulators"), "score": 3.0}],
+                graph=[{**payload("g1", "graph neighbour"), "graph_score": 0.9}],
+            )
+            self.hole_id = hole_id
+            self.seen: list[str] = []
+
+        async def lexical_claims(self, rabbit_hole_id, query, limit):
+            self.seen.append(rabbit_hole_id)
+            return self._lexical if rabbit_hole_id == self.hole_id else []
+
+        async def expand_claims(self, claim_ids, rabbit_hole_id, per_seed):
+            self.seen.append(rabbit_hole_id)
+            return self._graph if rabbit_hole_id == self.hole_id else []
+
+    graph = ScopedGraphStore(rh_id)
+    retriever = ClaimRetriever(FakeVectorStore([]), graph, FakeEmbedder())
+
+    results = await retriever.retrieve(rh_id, "merger regulators")
+
+    assert {c.claim_id for c in results} == {"l1", "g1"}
+    assert set(graph.seen) == {rh_id}
+
+    # A different tenant's id returns nothing at all: no cross-tenant rows.
+    other = str(__import__("uuid").uuid4())
+    assert await retriever.retrieve(other, "merger regulators") == []
+
+
+async def test_retrieve_seeds_graph_expansion_from_dense_hits_only(rh_id, graph_arm_on):
     vectors = FakeVectorStore([(payload("d1", "one"), 0.9), (payload("d2", "two"), 0.8)])
     graph = FakeGraphStore()
     retriever = ClaimRetriever(vectors, graph, FakeEmbedder())

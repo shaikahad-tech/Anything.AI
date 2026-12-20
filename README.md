@@ -24,6 +24,7 @@ Nothing is asserted without a source you can click. Disagreement is surfaced, no
 - [Testing](#testing)
 - [Troubleshooting](#troubleshooting)
 - [Known issues and limitations](#known-issues-and-limitations)
+- [Verification](#verification)
 
 ---
 
@@ -396,7 +397,8 @@ library, no download.
 ## Testing
 
 ```bash
-make test          # python -m pytest tests/ -q
+make test                 # python -m pytest tests/ -q
+python -m pytest tests eval/tests -q   # includes the evaluation's own tests
 ```
 
 The suite needs **no external services** — Qdrant and Neo4j are in-memory fakes behind the
@@ -408,9 +410,9 @@ What CI runs on every push and pull request to `main` (`.github/workflows/ci.yml
 
 | Job | Command |
 |---|---|
-| `lint` | `ruff check` + `ruff format --check` over `api workers packages tests` |
+| `lint` | `ruff check api workers packages tests eval` + `ruff format --check` over `api workers packages tests` |
 | `typecheck` | `mypy` over the three packages + `api/app` |
-| `test` | `python -m pytest tests/ -q` (3.12, deps from `api/requirements.txt`, packages editable) |
+| `test` | `python -m pytest tests/ -q` (3.12, deps from `api/requirements.txt`, packages editable) — note this does **not** collect `eval/tests`; see *Known issues* |
 | `import-check` | `python -c "import app.main"` — resolves every module, dependency and route |
 | `prompt-check` | imports `rhm_llm_prompts` and formats every template |
 | `docker` | builds `api/Dockerfile` and `workers/Dockerfile` with the repo root as context |
@@ -500,45 +502,124 @@ losing your request.
 
 ## Known issues and limitations
 
-Honest list, current as of this snapshot:
+Verified against this snapshot by running the thing being described. Where a claim below is a
+limitation of *this repository*, the command that demonstrates it is given.
 
-- **The web SPA is not in this repository yet.** `web/Dockerfile` and `web/nginx.conf` are ready
-  for a Vite app; `web/package.json` is missing, so `make web` and the `web` compose service
-  cannot start. Also note compose passes `VITE_API_BASE` as a *runtime* env var, but Vite inlines
-  env vars at **build** time — it must be a build arg (`docker build --build-arg VITE_API_BASE=…`).
-- **`docs/ARCHITECTURE.md` is stale** in places: it still describes an `apps/` layout and
-  "Anthropic SDK throughout". The code is flat (`api/`, `workers/`, `packages/`) and
-  provider-agnostic over plain HTTP. This README and the code are the source of truth.
-- **`api/pyproject.toml` and `workers/pyproject.toml` are stale.** They still list
-  `anthropic`, `openai`, `voyageai`, `qdrant-client`, `spacy`, `langfuse` and `httpx-clerk`.
-  `requirements.txt` is what's installed and is deliberate about not pinning vendor SDKs.
-- **Lint carve-outs.** `ruff check` runs with `--ignore E501,F401,F821`: 19 long lines, 14 unused
-  imports and 2 genuine `F821` undefined-name bugs exist in `workers/` (see next item). `ruff
-  format --check` excludes 27 files that predate the formatter; `make fmt` fixes them and the
-  exclude list in `ci.yml` can then be deleted.
-- **Two live bugs in `workers/`, found while wiring CI, not yet fixed:**
-  `workers/workers/tasks/crawl_article.py:131` calls `self.retry()` where `self` is undefined
-  (NameError on any crawl failure), and `workers/workers/tasks/timeline.py:143` uses `timezone`
-  without importing it (NameError when a timeline is generated).
-- **`DELETE /rabbitholes/{id}` breaks `import app.main`** with FastAPI 0.115: a 204 route
-  annotated `-> None` is read as a response model (`Status code 204 must not have a response
-  body`). The CI `import-check` job carries a documented shim until
-  `@router.delete(..., response_model=None)` is added.
-- **`mypy` carve-outs.** `--ignore-missing-imports` (no `py.typed` in the local packages, no
-  stubs for `boto3`/`reportlab`/`jose`), plus two pre-existing errors suppressed: an `assignment`
-  widening in `rhm_llm_client.describe()` and an `arg-type` on `float(value)` in
-  `api/app/services/export.py` (that file is excluded from the check).
-- **The extension's `seed_url` is currently dropped.** `RabbitHoleCreate` accepts only `topic`,
-  `depth` and `source_types`, so the field is silently ignored (Pydantic's default is to ignore
-  unknown keys). Crawling starts from the topic, not from the page you right-clicked.
-- **Collaboration is a channel, not a feature.** `/ws/collab/{id}` fans out messages; there is no
-  CRDT, no presence model and no conflict resolution.
-- **Cost control is a ceiling, not a meter.** `MAX_COST_PER_RABBIT_HOLE` is checked against
-  recorded usage; it does not abort an in-flight crawl mid-way.
+- **`web/` is empty.** `infra/docker/docker-compose.yml` defines a `web` service with
+  `context: ../../web`, and `make web` builds the same directory, so both fail: there is no
+  `Dockerfile`, no `package.json`, no SPA. (An earlier revision of this section claimed
+  `web/Dockerfile` and `web/nginx.conf` were "ready" — they do not exist.) Note for whoever adds
+  it: Vite inlines `VITE_API_BASE` at **build** time, so compose must pass it as a build arg, not
+  a runtime `environment:` entry.
+- **`api/pyproject.toml` and `workers/pyproject.toml` are stale.** They are Poetry manifests that
+  nobody installs from: `api/pyproject.toml` pins `fastapi ^0.111`, `httpx ^0.27` and lists
+  `httpx-clerk`, while `api/requirements.txt` — what `make install`, the Dockerfile and CI all use
+  — pins `fastapi==0.115.6`, `httpx==0.28.1` and has no `httpx-clerk`. Treat
+  `requirements.txt` as the source of truth; the Poetry files are historical.
+- **CI lint is red at its own pin.** `.github/workflows/ci.yml` installs `ruff==0.8.4`, which
+  reports 4 × `UP038` (`isinstance(x, (A, B))` → `A | B`) in `workers/`. Ruff 0.17.8 reports
+  nothing, so the fix is to bump the pin. Separately, `ruff.toml` does **not** ignore `F401` or
+  `F821`; only `make lint` passes `--ignore E501,F401,F821` on the command line, so CI is
+  stricter than the Makefile target and the two disagree about what "lint clean" means.
+- **CI does not collect the evaluation's own tests.** `pytest.ini` sets `testpaths = tests`, and
+  the `test` job runs `python -m pytest tests/ -q`, so `eval/tests/` is never collected by CI. The
+  evaluation itself is run by a separate `cd eval && python run_eval.py --strict` step, which does
+  **not** run the negative control (`--baseline term-overlap`); that step is the one that would
+  fail if the golden set became gameable again, so it should be added to CI.
+- **`workers/requirements.txt` does not list `pydantic`,** although `rhm_shared_types.models` —
+  imported by every task module — requires it. The worker image installs the local packages with
+  `--no-deps`, so a worker container can fail at import time. Unfixed; owned by the worker image
+  work.
+- **The browser extension's `seed_url` is silently dropped.** `RabbitHoleCreate` accepts only
+  `topic`, `depth` and `source_types`; `extension/background.js` sends `seed_url` and Pydantic
+  ignores unknown keys by default, so crawling starts from the topic, not the page you
+  right-clicked.
+- **Collaboration is a channel, not a feature.** `/ws/collab/{id}` fans frames out to the other
+  peers on the channel (origin ids are filtered out). There is no CRDT, no presence model and no
+  conflict resolution.
+- **Cost control is a ceiling, not a meter.** `MAX_COST_PER_RABBIT_HOLE` is compared against
+  recorded spend before the next stage is enqueued; it does not abort a crawl already in flight.
 - **Crawler coverage depends on optional keys.** Without `SERPER_API_KEY`, article search falls
-  back to DuckDuckGo (thinner results); without Reddit credentials, `reddit` sources are skipped.
+  back to scraping DuckDuckGo's HTML endpoint (thinner, more fragile results); without
+  `REDDIT_CLIENT_ID`/`REDDIT_CLIENT_SECRET`, `reddit` sources are skipped.
+- **`mypy` runs with carve-outs.** `--ignore-missing-imports` (no `py.typed` in the local
+  packages, no stubs for `boto3`/`reportlab`/`jose`), `api/app/services/export.py` is excluded, and
+  the `assignment` error code is disabled in the Makefile target. CI's `mypy packages/ api/app
+  --ignore-missing-imports` is looser than the Makefile's `make typecheck`.
+- **`docs/ARCHITECTURE.md` still contains an `apps/`-era paragraph** (it opens by saying the layout
+  is flat and that an earlier revision said otherwise), so read it with that in mind. `docs/` is
+  otherwise current.
 
 ---
+
+## Verification
+
+What is actually checked, and — more usefully — what is not. Numbers below are from the commands
+shown, run in this checkout.
+
+### The test suite
+
+```bash
+python -m pytest tests/ eval/tests -q      # 421 passed, 1 xfailed
+python -m pytest tests eval/tests -q --cov=api --cov-report=term   # 62% of api/
+```
+
+- **No network, no database, no API keys.** Every store is an in-memory fake behind the
+  `VectorStore` / `GraphStore` protocols; auth tests mint JWTs locally against a throwaway RSA key
+  and stub the JWKS cache; route tests drive the real ASGI app through `httpx.ASGITransport` with
+  `dependency_overrides`. Redis-backed rate limiting is disabled in the route tests.
+- **Coverage of `api/`: 62%** (measured; 32% before the route-level, tenant-isolation and
+  WebSocket-auth tests were added). Routers went from 0% to 52–89% (`rabbit-holes` 58%,
+  `chat` 89%), `app/main.py` 0% → 65%, `app/metrics.py` 0% → 54%, `app/deps.py` 0% → 83%,
+  `app/db/models.py` 0% → 100%.
+- **Not covered:** `api/app/routers/ws.py` is only 22% (the socket hub's pump loops need a live
+  Redis pub/sub), `services/export.py` 20%, `services/narrator.py` 30%, `telemetry.py` 32%,
+  `pubsub.py` 32%; `workers/` and the Alembic migration are not tested at all from this suite.
+- **One xfail, strict:** `tests/api/test_ws_auth.py::test_token_with_no_expiry_is_rejected`. A
+  token with no `exp` claim currently authenticates, because `python-jose` only validates `exp`
+  when it is present and `authenticate_websocket` never requires it. The test states the correct
+  contract; it is marked `xfail(strict=True)` so it turns red the day it starts passing (i.e. when
+  the auth code is fixed) and must then be un-marked. It is an application defect, not a test
+  defect.
+
+### The retrieval evaluation
+
+```bash
+python eval/run_eval.py                          # full hybrid + gate
+python eval/run_eval.py --baseline term-overlap  # the negative control
+python eval/run_eval.py --all                    # ablations + control side by side
+```
+
+**What it does prove.** On a 65-claim, 3-topic, 42-question golden set (22 of them phrased without
+their target's distinctive vocabulary), the shipped pipeline clears floors of recall@1 0.70,
+recall@5 0.90, MRR 0.80 and nDCG@10 0.80, while a trivial term-overlap sort scores 0.4861 / 0.7361
+/ 0.6321 / 0.6816 and fails them. `--baseline term-overlap` asserts that gap on every run: if the
+trivial ranker ever clears a ranking floor, the evaluation exits non-zero and says the golden set
+is too easy. That is the property the previous evaluation lacked — it was measured by a benchmark
+that a bag of words could pass.
+
+**What it does not prove.**
+
+- The **dense arm is an LSA surrogate**, not a trained encoder (see `eval/harness.py`). It is fit
+  on the 65 golden claims, so it knows nothing beyond their co-occurrence statistics. The margin
+  over the term-overlap control is real *for this surrogate*; it says nothing about the quality of
+  the production embedding model, and no number in `eval/results.json` should be quoted as an
+  embedding-quality claim.
+- The **corpus is small and synthetic-realistic**, and the floors are calibrated against it. They
+  are regression guards, not quality targets: a floor of 0.70 recall@1 means "this set has not
+  regressed", not "70% of real queries are answered".
+- **Refusal accuracy and false-refusal rate are reported but not gated.** Refusal here is produced
+  by a deterministic stub, and deciding whether a corpus can answer a question is an entailment
+  judgement the stub can only approximate; on paraphrased questions it cannot separate "the corpus
+  is silent about duck eggs" from "the question did not reuse the claim's words". Gating those two
+  numbers would gate the stub's heuristic.
+- **Citations are checked for existence, not support.** `RAGService` verifies that a cited claim id
+  was retrieved; it does not verify that the claim supports the sentence. Citation precision here
+  therefore measures "did the answer cite something acceptable", not grounded entailment.
+- **The graph arm contributes nothing measurable on this set.** `--all` shows the `no-graph`
+  ablation at the same recall as full-hybrid and *higher* citation precision: the graph arm's
+  neighbours are mostly noise at the shipped weight. Reported, not hidden — see `eval/REPORT.md`.
+- Nothing here measures **latency, cost, or behaviour against a live Qdrant/Neo4j**.
 
 ## License
 

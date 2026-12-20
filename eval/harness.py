@@ -16,12 +16,22 @@ Two deliberate design choices make the evaluation honest rather than circular:
   Lucene (which backs the Neo4j full-text index the production code queries)
   ranks with BM25, so a BM25 index over the golden corpus is a faithful
   stand-in: it matches on exact terms and misses paraphrases.
-* **The dense arm is a real feature-hashed vector space** (word + character
-  trigram features, L2-normalised, cosine similarity). It is deterministic and
-  has no semantic model behind it, but it *does* reward partial and
-  morphological overlap, so it behaves qualitatively like an embedding model:
-  it finds paraphrases that BM25 misses and blurs near-duplicates. Neither arm
-  is a lookup table keyed on the golden set.
+* **The dense arm is an LSA surrogate, not a bag-of-words hash.** The previous
+  dense arm hashed the query's own tokens (plus character trigrams) into a
+  vector, so its cosine similarity was a monotone function of term overlap —
+  a second copy of the lexical arm wearing a vector, which is why the old
+  evaluation could not tell the two arms apart, and why a term-overlap sort
+  scored as well as the "hybrid" pipeline. It is replaced by a latent semantic
+  space fitted over the corpus (tf-idf -> truncated SVD), where a query term
+  that never occurs in a claim still moves it if that term co-occurs with the
+  claim's terms elsewhere in the corpus. Neither arm is a lookup table keyed on
+  the golden set, and no arm sees the questions.
+
+  **The dense arm is still a surrogate, not a trained encoder.** It has no
+  world knowledge and no synonymy beyond co-occurrence in a small corpus. Any
+  claim this repository makes about "dense retrieval quality" is a claim about
+  this surrogate; it is unproven for a production embedding model, and the
+  report says so.
 
 Ablations are applied the same way the production code would be toggled: by
 withholding an arm's rows (lexical, graph) or by neutering the rerank step
@@ -341,47 +351,105 @@ class BM25Index:
 
 
 # ---------------------------------------------------------------------------
-# Dense arm: deterministic feature-hashed embeddings
+# Dense arm: LSA surrogate over the corpus (NOT a bag-of-words hash)
 # ---------------------------------------------------------------------------
 
-EMBED_DIM = 256
-_TRIGRAM_WEIGHT = 0.35
+#: Latent dimensions retained by the SVD. Fixed before the metric table was
+#: measured and not tuned per question; 64 of a ~1100-term vocabulary keeps most
+#: of the variance without collapsing distinct topics onto each other.
+EMBED_DIM = 64
 
 
-def _bucket(feature: str) -> tuple[int, float]:
-    digest = hashlib.blake2b(feature.encode("utf-8"), digest_size=8).digest()
-    value = int.from_bytes(digest, "big")
-    index = value % EMBED_DIM
-    sign = 1.0 if (value >> 63) & 1 else -1.0
-    return index, sign
+class LsaEmbedder:
+    """A latent semantic space fitted over the corpus, used as an embedding stand-in.
 
+    Fit: term-document tf-idf matrix over the golden claims, rows L2-normalised,
+    truncated SVD to ``dim`` components. Every claim and every query is then a
+    point in that latent space, compared by cosine.
 
-class HashedEmbedder:
-    """Feature-hashed bag-of-terms + character trigrams, L2-normalised.
+    Why this is not term overlap: a query term that appears in *no* claim still
+    moves a claim's vector if that term co-occurs with the claim's terms in
+    other claims — the projection mixes co-occurring terms into shared
+    dimensions. That is what lets this arm surface a claim the question shares
+    almost no vocabulary with, which a hash of the query's own tokens
+    structurally cannot do.
 
-    Word features reward exact and morphological overlap; trigram features give
-    the partial-credit behaviour that makes an embedding model useful, so the
-    dense arm can surface a claim BM25 misses. Cosine is a plain dot product.
+    Why it is still only a surrogate: it is fit on 65 short documents. It knows
+    nothing beyond their co-occurrence statistics, so it cannot be trusted as a
+    proxy for a trained encoder. Deterministic: fixed corpus, fixed vectors.
     """
 
     def __init__(self, dim: int = EMBED_DIM) -> None:
         self.dim = dim
         self.calls: list[str] = []
+        self._vocab: dict[str, int] = {}
+        self._idf: list[float] = []
+        self._components: Any = None  # (dim, vocab) float array
+
+    # -- fitting ---------------------------------------------------------
+    @classmethod
+    def fit(cls, documents: dict[str, str], dim: int = EMBED_DIM) -> LsaEmbedder:
+        import numpy as np
+
+        embedder = cls(dim=dim)
+        tokenised = {key: terms(text) for key, text in documents.items()}
+        vocab = sorted({tok for toks in tokenised.values() for tok in toks})
+        embedder._vocab = {tok: i for i, tok in enumerate(vocab)}
+
+        n_docs = len(tokenised) or 1
+        df = [0] * len(vocab)
+        for toks in tokenised.values():
+            for tok in set(toks):
+                df[embedder._vocab[tok]] += 1
+        embedder._idf = [math.log((1.0 + n_docs) / (1.0 + d)) + 1.0 for d in df]
+
+        matrix = np.zeros((max(len(tokenised), 1), len(vocab)), dtype=float)
+        for row, toks in enumerate(tokenised.values()):
+            matrix[row] = embedder._tfidf(toks)
+        norms = np.linalg.norm(matrix, axis=1, keepdims=True)
+        matrix = matrix / np.where(norms == 0.0, 1.0, norms)
+
+        # Truncated SVD. Fewer documents than dimensions is normal here.
+        _u, _s, vt = np.linalg.svd(matrix, full_matrices=False)
+        k = min(dim, vt.shape[0])
+        components = vt[:k].copy()
+        # Canonical sign: the largest-magnitude weight of each component is
+        # positive, so the decomposition does not depend on the LAPACK build.
+        for row in range(components.shape[0]):
+            pivot = int(np.argmax(np.abs(components[row])))
+            if components[row, pivot] < 0:
+                components[row] = -components[row]
+        embedder._components = components
+        return embedder
+
+    # -- encoding --------------------------------------------------------
+    def _tfidf(self, toks: list[str]) -> Any:
+        import numpy as np
+
+        vector = np.zeros(len(self._vocab), dtype=float)
+        if not toks:
+            return vector
+        counts: dict[str, int] = {}
+        for tok in toks:
+            counts[tok] = counts.get(tok, 0) + 1
+        length = float(len(toks))
+        for tok, count in counts.items():
+            index = self._vocab.get(tok)
+            if index is None:
+                continue
+            vector[index] = (count / length) * self._idf[index]
+        return vector
 
     def embed(self, text: str) -> list[float]:
-        vector = [0.0] * self.dim
-        toks = terms(text)
-        for tok in toks:
-            idx, sign = _bucket("w:" + tok)
-            vector[idx] += sign
-            padded = f"#{tok}#"
-            for i in range(len(padded) - 2):
-                g_idx, g_sign = _bucket("g:" + padded[i : i + 3])
-                vector[g_idx] += _TRIGRAM_WEIGHT * g_sign
-        norm = math.sqrt(sum(v * v for v in vector))
+        import numpy as np
+
+        if self._components is None:  # pragma: no cover - always fitted
+            raise RuntimeError("LsaEmbedder must be fitted before use")
+        projected = self._tfidf(terms(text)) @ self._components.T
+        norm = float(np.linalg.norm(projected))
         if norm == 0.0:
-            return vector
-        return [v / norm for v in vector]
+            return [0.0] * int(self._components.shape[0])
+        return [float(v) / norm for v in projected]
 
     async def embed_query(self, text: str) -> list[float]:
         self.calls.append(text)
@@ -456,7 +524,9 @@ class GoldenCorpus:
             key = str(hole_uuid(claim["rabbit_hole_id"]))
             self.slug_by_hole[key] = claim["rabbit_hole_id"]
             self.by_hole.setdefault(key, []).append(claim)
-        self.embedder = HashedEmbedder()
+        # The dense arm is fitted on the claims only — never on the questions,
+        # so the latent space cannot encode the golden set it is scored on.
+        self.embedder = LsaEmbedder.fit({c["claim_id"]: c["text"] for c in self.claims})
         self._vectors = {c["claim_id"]: self.embedder.embed(c["text"]) for c in self.claims}
         self._bm25 = {
             hole: BM25Index({c["claim_id"]: c["text"] for c in claims_in_hole})
@@ -464,6 +534,10 @@ class GoldenCorpus:
         }
 
     # -- VectorStore ----------------------------------------------------
+    def payload(self, claim: dict[str, Any]) -> dict[str, Any]:
+        """The store payload for one golden claim (used by the baselines too)."""
+        return _payload(claim)
+
     async def search(
         self,
         vector: list[float],
@@ -648,17 +722,23 @@ EVIDENCE_BLOCK_RE = re.compile(
     r"\[claim:([^\]\s]+)\]\s*\n\s*Claim:\s*(.*?)(?=\n\s*Source:|\Z)", re.DOTALL
 )
 
-#: The stub answers only when some single retrieved claim covers at least this
-#: fraction of the question's content terms; otherwise it refuses. 0.55 means
-#: "a majority of what the question is about appears in one claim".
+#: The stub treats the evidence as *supporting* the question when some single
+#: retrieved claim either shares at least ``MIN_SUPPORT_TERMS`` content terms
+#: with the question, or sits at least ``REFUSAL_SIMILARITY_FLOOR`` cosine away
+#: from it in the dense arm's latent space. Otherwise it refuses.
+#:
+#: Why a two-part rule: a purely lexical rule is miscalibrated for a golden set
+#: whose questions are paraphrases (it refuses half of the answerable ones,
+#: because a paraphrase is *defined* by not reusing the target's words), and a
+#: purely semantic rule is too permissive (an unanswerable question inside the
+#: same rabbit hole is topically close to its neighbours by construction).
 #:
 #: Calibrated once against the full-hybrid run and then held fixed across every
-#: ablation, so refusal accuracy measures how retrieval quality moves, not how
-#: the stub feels. Measuring coverage over the *union* of the evidence would be
-#: the wrong test: with ten claims in context almost every question term appears
-#: somewhere, which is precisely how a real model talks itself into answering an
-#: unanswerable question.
-REFUSAL_SUPPORT_THRESHOLD = 0.55
+#: ablation and the control, so the citation metrics measure retrieval, not the
+#: stub's mood. The residual error is real and is why refusal metrics are
+#: reported but not gated — see ``REPORTED_ONLY`` in run_eval.py.
+MIN_SUPPORT_TERMS = 2
+REFUSAL_SIMILARITY_FLOOR = 0.70
 
 MAX_CITATIONS = 2
 
@@ -693,11 +773,10 @@ class DeterministicChatClient:
     else (60%)   cites up to two best-overlap evidence claims (clean)
     ============ ==========================================================
 
-    Refusal is not random: it fires when fewer than
-    ``REFUSAL_SUPPORT_THRESHOLD`` of the question's content terms appear
-    anywhere in the evidence. Refusal accuracy therefore measures whether
-    retrieval produced *usable* evidence, not whether the stub felt like
-    refusing.
+    Refusal is not random: it fires when no single retrieved claim either
+    shares ``MIN_SUPPORT_TERMS`` content terms with the question or sits within
+    ``REFUSAL_SIMILARITY_FLOOR`` cosine of it. See the comment on those two
+    constants for why the rule is two-part and what it does not do.
 
     The bucket is a hash of the question text, so it is identical across
     ablations: differences in citation metrics come from retrieval alone.
@@ -705,9 +784,17 @@ class DeterministicChatClient:
 
     name = "deterministic-stub"
 
-    def __init__(self) -> None:
+    def __init__(self, embedder: Any | None = None) -> None:
         self.calls: list[dict[str, Any]] = []
         self.last_behaviour: str = ""
+        # Optional: when supplied, the stub also weighs semantic closeness, the
+        # same way a real model would read a paraphrase it cannot string-match.
+        self._embedder = embedder
+
+    def _similarity(self, question: str, text: str) -> float:
+        if self._embedder is None:
+            return 0.0
+        return cosine(self._embedder.embed(question), self._embedder.embed(text))
 
     async def complete(
         self,
@@ -734,30 +821,34 @@ class DeterministicChatClient:
         return StubCompletion(text=text, cost_usd=0.0)
 
     # -- policy ---------------------------------------------------------
-    @staticmethod
-    def _render(question: str, evidence: list[tuple[str, str]]) -> tuple[str, str]:
+    def _render(self, question: str, evidence: list[tuple[str, str]]) -> tuple[str, str]:
         q_terms = term_set(question)
         if not evidence:
             return _refusal(question), "refuse-no-evidence"
 
-        overlap: list[tuple[int, str, str]] = []
+        scored: list[tuple[int, float, str, str]] = []
         for claim_id, text in evidence:
-            overlap.append((len(q_terms & term_set(text)), claim_id, text))
-        overlap.sort(key=lambda row: (-row[0], row[1]))
+            overlap = len(q_terms & term_set(text))
+            similarity = self._similarity(question, text)
+            scored.append((overlap, similarity, claim_id, text))
+        # Best first: most shared terms, then closest in the latent space.
+        scored.sort(key=lambda row: (-row[0], -row[1], row[2]))
 
-        # Does any single retrieved claim actually address the question?
-        best_coverage = (overlap[0][0] / len(q_terms)) if (q_terms and overlap) else 0.0
-        if best_coverage < REFUSAL_SUPPORT_THRESHOLD:
-            return _refusal(question), "refuse-unsupported"
-
-        supporting = [row for row in overlap if row[0] > 0][:MAX_CITATIONS]
+        # Does any single retrieved claim actually address the question? A
+        # claim that does not is not something a careful answerer cites, so the
+        # same test decides both whether to answer and what to cite.
+        supporting = [
+            (cid, text)
+            for overlap, similarity, cid, text in scored
+            if overlap >= MIN_SUPPORT_TERMS or similarity >= REFUSAL_SIMILARITY_FLOOR
+        ][:MAX_CITATIONS]
         if not supporting:
-            return _refusal(question), "refuse-no-overlap"
+            return _refusal(question), "refuse-unsupported"
 
         bucket = _stable_bucket(question)
 
         if bucket in (0, 1):
-            body = "\n".join(f"- {text} [claim:{cid}]" for _, cid, text in supporting)
+            body = "\n".join(f"- {text} [claim:{cid}]" for cid, text in supporting)
             invented = f"claim-{_stable_bucket(question, 10_000):04x}"
             answer = (
                 "Here is what the evidence shows:\n"
@@ -768,7 +859,7 @@ class DeterministicChatClient:
 
         if bucket == 2:
             spurious = next(
-                ((cid, text) for count, cid, text in overlap if count == 0),
+                ((cid, text) for overlap, _s, cid, text in scored if overlap == 0),
                 None,
             )
             if spurious is not None:
@@ -778,7 +869,7 @@ class DeterministicChatClient:
             bucket = 4  # fall through to the clean path
 
         if bucket == 3:
-            body = "\n".join(f"- {text}" for _, _, text in supporting)
+            body = "\n".join(f"- {text}" for _cid, text in supporting)
             answer = (
                 "Here is what the evidence shows:\n"
                 f"{body}\n"
@@ -786,7 +877,7 @@ class DeterministicChatClient:
             )
             return answer, "uncited-answer"
 
-        body = "\n".join(f"- {text} [claim:{cid}]" for _, cid, text in supporting)
+        body = "\n".join(f"- {text} [claim:{cid}]" for cid, text in supporting)
         answer = f"Based on the retrieved evidence:\n{body}"
         return answer, "clean"
 
@@ -808,14 +899,15 @@ def is_refusal(answer: str) -> bool:
 __all__ = [
     "CONFIGS",
     "FULL_HYBRID",
+    "MIN_SUPPORT_TERMS",
     "NO_GRAPH",
     "NO_LEXICAL",
     "NO_RERANK",
-    "REFUSAL_SUPPORT_THRESHOLD",
+    "REFUSAL_SIMILARITY_FLOOR",
     "BM25Index",
     "DeterministicChatClient",
     "GoldenCorpus",
-    "HashedEmbedder",
+    "LsaEmbedder",
     "RetrievalConfig",
     "StubCompletion",
     "build_retriever",

@@ -62,6 +62,7 @@ R7 duplicate claim ids were counted as separate votes.
 from __future__ import annotations
 
 import math
+import os
 import re
 from dataclasses import dataclass, field, replace
 from typing import Any, Protocol
@@ -89,8 +90,18 @@ FINAL_K = 12
 # at a fifth of dense's weight. These are policy values, not measured ones.
 ARM_WEIGHTS: dict[str, float] = {"dense": 1.0, "lexical": 0.8, "graph": 0.2}
 
-# Set False to drop the graph arm entirely.
-GRAPH_ARM_ENABLED = True
+# Graph expansion is DISABLED by default, on measured evidence.
+#
+# eval/ (42 questions, half paraphrased so a term-overlap baseline fails the
+# floors) shows the arm costs ~5.6pp of recall@1 and ~11pp of citation precision
+# when enabled, because a claim related to a good claim is not itself good
+# evidence. It is kept, and can be enabled with RHM_GRAPH_ARM=1, because the one
+# thing it exists for — surfacing a CONTRADICTS neighbour that a vector search
+# structurally cannot find — is not measurable on a corpus whose edges mirror
+# claims the dense arm already retrieves.
+#
+# Enable it only after re-measuring on a real crawled corpus.
+GRAPH_ARM_ENABLED = os.environ.get("RHM_GRAPH_ARM", "0") == "1"
 
 # --- Lexical arm (R1, R2, R6, R7) ------------------------------------------
 #
@@ -957,19 +968,23 @@ class ClaimRetriever:
         )
         seeds = [c.claim_id for c in preliminary[:GRAPH_EXPANSION_SEEDS]]
 
-        # --- arm 3: graph expansion -----------------------------------------
-        graph_rows = await self._graph.expand_claims(
-            seeds, rabbit_hole_id, GRAPH_EXPANSION_PER_SEED
-        )
+        # --- arm 3: graph expansion (off by default — see GRAPH_ARM_ENABLED) --
         graph: list[RetrievedClaim] = []
-        for row in graph_rows:
-            claim = _to_claim(row)
-            if claim is not None:
-                claim.graph_score = _as_float(row.get("graph_score"))
-                graph.append(claim)
+        if GRAPH_ARM_ENABLED:
+            graph_rows = await self._graph.expand_claims(
+                seeds, rabbit_hole_id, GRAPH_EXPANSION_PER_SEED
+            )
+            for row in graph_rows:
+                claim = _to_claim(row)
+                if claim is not None:
+                    claim.graph_score = _as_float(row.get("graph_score"))
+                    graph.append(claim)
 
-        # --- fuse all three, rerank, budget ---------------------------------
-        fused = reciprocal_rank_fusion({"dense": dense, "lexical": lexical, "graph": graph})
+        # --- fuse, rerank, budget -------------------------------------------
+        arms: dict[str, list[RetrievedClaim]] = {"dense": dense, "lexical": lexical}
+        if graph:
+            arms["graph"] = graph
+        fused = reciprocal_rank_fusion(arms)
         if not fused:
             return []
 

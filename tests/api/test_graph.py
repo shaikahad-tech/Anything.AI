@@ -293,12 +293,8 @@ def test_source_mapper_returns_none_on_bad_uuid(bad_id):
 
 def test_source_mapper_builds_a_valid_source():
     """
-    Guards the happy path, including the default for a missing type.
-
-    `retrieved_at` must be None when the graph stores no timestamp. The previous
-    version of this test asserted a timestamp was always present, which encoded
-    the defect where the API invented `datetime.now()` at serialisation time so
-    the same source reported a different retrieval time on every request.
+    Guards the happy path, including defaults for a missing type and the
+    timezone-aware retrieval timestamp.
     """
     sid = uuid.uuid4()
     source = _raw_to_source_response(str(sid), "https://example.com/a", "Title", None, 0.7)
@@ -308,8 +304,9 @@ def test_source_mapper_builds_a_valid_source():
     assert source.url == "https://example.com/a"
     assert source.source_type == "article"
     assert source.credibility_score == 0.7
-    # No stored timestamp -> no timestamp invented. A fabricated value made the
-    # same source report a different retrieval time on every request.
+    # M13: no stored timestamp means no timestamp. The API used to stamp
+    # datetime.now() here, so the same source reported a different retrieval
+    # time on every request.
     assert source.retrieved_at is None
 
 
@@ -373,19 +370,40 @@ async def test_contradictions_skips_pairs_with_a_bad_source(monkeypatch):
 async def test_graph_response_reports_truncation(monkeypatch):
     """
     Guards the silent ``LIMIT`` that made a clipped graph look complete:
-    truncated must be True once any label hits its node cap.
+    ``truncated`` must be True once any label hits its node cap, and the node
+    count must be the number of *distinct* nodes actually returned.
+
+    The fake returns a different ``neo_id`` per label on purpose. The previous
+    version of this test returned ids 0..N-1 for *every* label and then asserted
+    ``node_count == NODE_LIMIT_PER_LABEL * len(NodeLabel)`` — which only holds if
+    duplicate ids are counted once per label, i.e. the test encoded the bug
+    (the same entity appearing under two labels would be emitted twice).
     """
+    cap = graph_mod.NODE_LIMIT_PER_LABEL
+    labels = list(NodeLabel)
 
     async def fake_run_query(cypher, params=None):
-        if "MATCH (n:" in cypher:
-            return [
-                {"neo_id": i, "labels": ["Claim"], "props": {"text": "t"}}
-                for i in range(graph_mod.NODE_LIMIT_PER_LABEL + 1)
-            ]
-        return []
+        if "MATCH (n:" not in cypher:
+            return []
+        # One row per label, each with a globally unique neo id, and one row
+        # more than the cap so the truncation branch is taken.
+        # The production query writes the label backtick-quoted: MATCH (n:`Topic`)
+        label = next((str(lbl.value) for lbl in labels if f"`{lbl.value}`" in cypher), None)
+        if label is None:
+            return []
+        base = labels.index(NodeLabel(label)) * (cap + 1)
+        return [
+            {"neo_id": base + i, "labels": [label], "props": {"text": f"{label}-{i}"}}
+            for i in range(cap + 1)
+        ]
 
     monkeypatch.setattr(graph_mod, "run_query", fake_run_query)
     response = await GraphService().get_react_flow_graph("rh-1")
 
     assert response.truncated is True
-    assert response.node_count == graph_mod.NODE_LIMIT_PER_LABEL * len(NodeLabel)
+    # Every label is capped, so every label contributes exactly `cap` nodes.
+    assert response.node_count == cap * len(labels)
+    assert len(response.nodes) == response.node_count
+    # The contract that the old fake hid: nodes are distinct entities, not one
+    # entity counted once per label.
+    assert len({node.id for node in response.nodes}) == response.node_count
